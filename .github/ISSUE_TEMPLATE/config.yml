@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: 安全问题（私下报告）
+  - name: Security issue (private report)
     url: https://github.com/DotNetAge/ratom/security/advisories/new
-    about: 请不要在公开 issue 中报告安全漏洞，按安全政策私下联系维护者。
-  - name: 提问与讨论
+    about: Do not report security vulnerabilities in public issues. See the security policy for the private channel.
+  - name: Questions and discussion
     url: https://github.com/DotNetAge/ratom/issues/new?template=question.md
-    about: 使用方式、设计取舍、选型之类的疑问。
+    about: Questions about usage, configuration, or design trade-offs.

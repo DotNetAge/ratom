@@ -1,42 +1,42 @@
-name: 功能建议
-description: 提出一个新能力或改进
+name: Feature request
+description: Suggest a new capability or improvement
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        请先阅读 [DESIGN.md](../blob/main/docs/DESIGN.md) 了解内核的设计边界：内核只做 ReAct 编排，会话存储、上下文压缩、RAG、沙箱、Provider 抽象都由宿主或独立包提供。能落在内核之外的，通常不会被接受进内核。
+        Please read [docs/DESIGN.md](../blob/main/docs/DESIGN.md) first to understand the kernel's design boundary: the kernel only does ReAct orchestration; session storage, context compaction, RAG, sandboxing, and provider abstraction are provided by the host or separate packages. Anything that can live outside the kernel is usually not accepted into the kernel.
   - type: textarea
     id: problem
     attributes:
-      label: 要解决的问题
-      description: 现在哪里不够用？在什么场景下遇到？
+      label: Problem to solve
+      description: What is insufficient today? In what scenario did you hit it?
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: 建议的方案
-      description: 你希望怎么改？如果有 API 草图更好。
+      label: Proposed solution
+      description: How would you change it? An API sketch is welcome.
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
-      label: 考虑过的替代方案
+      label: Alternatives considered
   - type: dropdown
     id: scope
     attributes:
-      label: 影响范围
+      label: Affected scope
       options:
-        - 内核（ReAct 循环、事件、钩子）
-        - 工具层
+        - Kernel (ReAct loop, events, hooks)
+        - Tools layer
         - CLI
-        - 文档 / 技能
-        - 构建与发布
+        - Docs / skills
+        - Build and release
   - type: checkboxes
     id: willing
     attributes:
-      label: 你的意向
+      label: Willingness
       options:
-        - label: 我愿意提交 PR 实现这个功能
+        - label: I am willing to submit a pull request to implement this

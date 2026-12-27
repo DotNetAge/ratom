@@ -1,24 +1,24 @@
 ---
-name: 提问
-about: 使用方式、配置或设计取舍方面的疑问
-title: "[问题] "
+name: Question
+about: Questions about usage, configuration, or design trade-offs
+title: "[Question] "
 labels: ["question"]
 ---
 
-**你想解决什么**
+**What are you trying to do**
 
-<!-- 描述你的场景和目标。 -->
+<!-- Describe your scenario and goal. -->
 
-**你已经尝试过什么**
+**What have you tried**
 
-<!-- 看过的文档、试过的写法。 -->
+<!-- Docs you read, things you tried. -->
 
-**相关版本与环境**
+**Version and environment**
 
-- ratom 版本：
-- Rust 版本：
-- 操作系统：
+- ratom version:
+- Rust version:
+- OS:
 
-**补充信息**
+**Additional context**
 
-<!-- 代码片段、日志、链接等。 -->
+<!-- Code snippets, logs, links. -->

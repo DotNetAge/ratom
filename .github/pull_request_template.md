@@ -1,33 +1,33 @@
-## 改动说明
+## What changed
 
-<!-- 这个 PR 解决了什么问题？为什么要这样改？ -->
+<!-- What problem does this PR solve? Why this approach? -->
 
-## 关联 issue
+## Related issue
 
 <!-- Closes #123 -->
 
-## 改动类型
+## Type of change
 
-- [ ] 修复 bug
-- [ ] 新功能
-- [ ] 文档
-- [ ] 重构 / 性能
-- [ ] 构建 / CI / 发布
-- [ ] 破坏性变更（请说明迁移方式）
+- [ ] Bug fix
+- [ ] New feature
+- [ ] Documentation
+- [ ] Refactor / performance
+- [ ] Build / CI / release
+- [ ] Breaking change (describe migration)
 
-## 验证
+## Verification
 
-<!-- 写清你跑了哪些检查、如何验证的。 -->
+<!-- Which checks did you run? How did you verify? -->
 
 - [ ] `cargo fmt --check`
 - [ ] `cargo test --all-targets`
 - [ ] `cargo clippy --all-targets -- -D warnings`
 - [ ] `cargo check --target wasm32-unknown-unknown --lib`
-- [ ] 涉及 feature / 传输 / 依赖时：`--no-default-features` 检查已跑
+- [ ] For feature / transport / dependency changes: `--no-default-features` checks run
 
-## 检查清单
+## Checklist
 
-- [ ] 已阅读 `AGENTS.md`，改动符合其中的约定
-- [ ] 公开 API / 文案 / 默认值 / 事件顺序有变动时，已按约定同步文档与示例
-- [ ] 新增或修改的文档与相邻文件语种、口吻一致
-- [ ] 无安全漏洞引入（无 `unwrap()`、越界索引、命令注入、路径穿越等）
+- [ ] I have read `AGENTS.md` and the change follows its conventions
+- [ ] Public API / copy / defaults / event ordering changed: docs and examples updated as required
+- [ ] New or edited docs match the language and tone of neighboring files
+- [ ] No security vulnerabilities introduced (no `unwrap()`, out-of-bounds indexing, command injection, or path traversal)

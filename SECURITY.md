@@ -1,47 +1,49 @@
-# 安全政策
+# Security Policy
 
-## 支持的版本
+[简体中文](SECURITY.zh-CN.md)
 
-只有最新发布的版本接收安全修复。
+## Supported Versions
 
-| 版本 | 是否支持 |
+Only the latest released version receives security fixes.
+
+| Version | Supported |
 |---|---|
-| 0.2.x（当前发布版） | 是 |
-| 更早版本 | 否 |
+| 0.2.x (current release) | Yes |
+| Earlier versions | No |
 
-## 报告漏洞
+## Reporting a Vulnerability
 
-**请不要通过公开 issue、讨论区或 PR 报告安全漏洞。**
+**Do not report security vulnerabilities through public issues, discussions, or pull requests.**
 
-报告方式（任选其一）：
+How to report (either option):
 
-1. 发送邮件至 <csharp2002@hotmail.com>，标题注明 `[SECURITY] ratom`。
-2. 使用 GitHub 的 [私下漏洞报告](https://github.com/DotNetAge/ratom/security/advisories/new)（若仓库已开启该功能）。
+1. Email csharp2002@hotmail.com with `[SECURITY] ratom` in the subject.
+2. Use GitHub's [private vulnerability reporting](https://github.com/DotNetAge/ratom/security/advisories/new) if enabled for this repository.
 
-请在报告中尽量包含：
+Please include as much of the following as you can:
 
-- 受影响的版本与 commit
-- 复现步骤或最小复现样例
-- 影响范围与可能的利用方式
-- 已知的缓解方式（如有）
+- Affected version and commit
+- Steps to reproduce, or a minimal reproduction
+- Impact and possible ways the issue could be exploited
+- Any known mitigations
 
-## 处理流程
+## Process
 
-- 收到报告后尽快确认并回复。
-- 确认问题后进行修复，并在修复发布前与报告者协调公开时间。
-- 修复发布后在 Release 说明或 Security Advisory 中致谢报告者（如对方同意）。
+- Reports are acknowledged and answered as soon as possible.
+- Once confirmed, a fix is prepared and a public disclosure date is coordinated with the reporter.
+- After the fix ships, the reporter is credited in the release notes or the Security Advisory (with their consent).
 
-## 范围
+## Scope
 
-本项目是嵌入宿主应用的 Agent Harness 内核。以下情况通常视为**不在范围内**：
+This project is an Agent Harness kernel embedded in a host application. The following are generally **out of scope**:
 
-- 宿主应用自身引入的漏洞
-- 模型（LLM）输出内容本身，或提示注入导致的模型行为
-- 依赖库的已知漏洞已在上游修复且可通过升级解决的情况
+- Vulnerabilities introduced by the host application itself
+- Model (LLM) output itself, or model behavior caused by prompt injection
+- Known vulnerabilities in dependencies that are already fixed upstream and can be resolved by upgrading
 
-以下情况**在范围内**，欢迎报告：
+The following are **in scope** and welcome:
 
-- 工具层绕过授权或写前读校验
-- 命令执行或路径处理中的越权与注入
-- 取消、超时机制失效导致子进程残留
-- 影响 `cargo install`、预编译发布物或 APT 源完整性的问题
+- Tool-layer bypasses of authorization or the read-before-write check
+- Privilege escalation and injection in command execution or path handling
+- Cancellation or timeout failures that leave child processes behind
+- Issues affecting the integrity of `cargo install`, prebuilt release artifacts, or the APT source

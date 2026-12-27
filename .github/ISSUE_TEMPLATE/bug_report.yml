@@ -1,55 +1,55 @@
-name: 问题反馈
-description: 报告一个 bug 或异常行为
+name: Bug report
+description: Report a bug or unexpected behavior
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        提交前请先搜索是否已有相同问题。安全漏洞请勿在此提交，见 [安全政策](../security/policy)。
+        Please search existing issues before submitting. Do not report security vulnerabilities here; see [SECURITY.md](../blob/main/SECURITY.md).
   - type: textarea
     id: what-happened
     attributes:
-      label: 问题描述
-      description: 清楚说明发生了什么、你期望发生什么。
+      label: What happened
+      description: Describe what happened and what you expected to happen.
     validations:
       required: true
   - type: textarea
     id: reproduce
     attributes:
-      label: 复现步骤
-      description: 最小复现代码或命令。能直接运行最好。
+      label: Steps to reproduce
+      description: "A minimal reproduction: code or commands. Runnable is best."
       render: rust
     validations:
       required: true
   - type: input
     id: version
     attributes:
-      label: 版本
-      description: ratom 版本或 commit hash
+      label: Version
+      description: ratom version or commit hash
       placeholder: "0.2.2"
     validations:
       required: true
   - type: input
     id: rust-version
     attributes:
-      label: Rust 版本
+      label: Rust version
       placeholder: "rustc 1.88.0"
   - type: dropdown
     id: features
     attributes:
-      label: 启用的 feature
+      label: Enabled features
       multiple: true
       options:
-        - 默认（openai + control）
+        - default (openai + control)
         - tools
         - no-default-features
   - type: input
     id: os
     attributes:
-      label: 操作系统与架构
+      label: OS and architecture
       placeholder: "macOS 15 / aarch64"
   - type: textarea
     id: logs
     attributes:
-      label: 相关日志或输出
+      label: Relevant logs or output
       render: text
