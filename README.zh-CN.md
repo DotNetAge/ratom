@@ -53,7 +53,7 @@ $ ratom "src/ 里哪些文件提到了 TODO？"
 
 ```toml
 [dependencies]
-ratom = "0.2.1"
+ratom = "0.2.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # 仅宿主自己的 main 需要
 ```
 
@@ -198,7 +198,7 @@ cargo binstall ratom   # 预编译二进制，装进 ~/.cargo/bin
 
 ## 状态
 
-当前版本 `0.2.1`，已发布至 [crates.io](https://crates.io/crates/ratom)，API 文档见 [docs.rs](https://docs.rs/ratom)。API 仍在收敛，破坏性变更以 `feat!` 提交标注。
+当前版本 `0.2.2`，已发布至 [crates.io](https://crates.io/crates/ratom)，API 文档见 [docs.rs](https://docs.rs/ratom)。API 仍在收敛，破坏性变更以 `feat!` 提交标注。
 
 欢迎贡献；小修之外的改动请先开 issue 讨论。
 

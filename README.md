@@ -53,7 +53,7 @@ These hold in the kernel and the tool layer, not by the model's good behaviour:
 
 ```toml
 [dependencies]
-ratom = "0.2.1"
+ratom = "0.2.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # only for your own main
 ```
 
@@ -198,7 +198,7 @@ Every release ships `ratom-<version>-<target>.tar.gz` and `.deb` for `aarch64` a
 
 ## Status
 
-Version `0.2.1`, published on [crates.io](https://crates.io/crates/ratom) with API docs at [docs.rs](https://docs.rs/ratom). The API is still changing; breaking changes ship as `feat!` commits.
+Version `0.2.2`, published on [crates.io](https://crates.io/crates/ratom) with API docs at [docs.rs](https://docs.rs/ratom). The API is still changing; breaking changes ship as `feat!` commits.
 
 Contributions are welcome. For anything beyond a small fix, open an issue first.
 

@@ -39,7 +39,7 @@ Related documents (all inside the ratom repository): for the project overview se
 
 ```toml
 [dependencies]
-ratom = "0.2.1"   # use path for local development
+ratom = "0.2.2"   # use path for local development
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # the host's own async entry point
 serde_json = "1"     # parse arguments in custom tools
 ```
@@ -53,7 +53,7 @@ serde_json = "1"     # parse arguments in custom tools
 For only the pure loop kernel:
 
 ```toml
-ratom = { version = "0.2.1", default-features = false }
+ratom = { version = "0.2.2", default-features = false }
 ```
 
 ## 2. Entry Points

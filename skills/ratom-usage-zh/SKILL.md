@@ -33,7 +33,7 @@ metadata:
 
 ```toml
 [dependencies]
-ratom = "0.2.1"
+ratom = "0.2.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde_json = "1"
 async-trait = "0.1"
