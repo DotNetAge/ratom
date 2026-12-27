@@ -3,8 +3,9 @@
 //! 用法：`ratom [选项] [问题...]`，或 `echo "问题" | ratom`。
 //! 安装：`cargo install --path .`。
 //!
-//! 最小选项解析只识别 `-i/--image <path>`（可重复）与 `-f/--file <path>`（可重复）；
-//! 无法识别的参数仍按旧规则用单个空格拼成问题文本。`--` 之后的所有参数一律是问题文本。
+//! 选项解析识别 `-h/--help`、`-V/--version`、`-i/--image <path>`（可重复）与
+//! `-f/--file <path>`（可重复）；其它无法识别的参数仍按旧规则用单个空格拼成问题文本。
+//! `--` 之后的所有参数一律是问题文本。
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -23,7 +24,15 @@ async fn main() -> ExitCode {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = match parse_args(&args) {
-        Ok(cli) => cli,
+        Ok(CliAction::Help) => {
+            println!("{}", help_text(zh));
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliAction::Version) => {
+            println!("ratom {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliAction::Run(cli)) => cli,
         Err(message) => {
             eprintln!("{}", parse_error_text(zh, &message));
             return ExitCode::from(1);
@@ -155,6 +164,14 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// 解析结果：帮助、版本，或一次实际运行的问题片段与图片路径。
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Version,
+    Run(CliArgs),
+}
+
 /// 解析后的命令行输入：问题片段（保持 argv 顺序）与图片路径。
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliArgs {
@@ -171,14 +188,15 @@ enum InputPiece {
 
 /// 最小选项解析。
 ///
+/// - `-h` / `--help`：打印帮助并以退出码 0 结束，不发起网络请求。
+/// - `-V` / `--version`：打印版本号并以退出码 0 结束，不发起网络请求。
 /// - `-i` / `--image <path>`：可重复，收集为图片路径（run 时由 `Agent::image` 读取）。
 /// - `-f` / `--file <path>`：可重复，收集为文件片段，渲染问题时读取并内联。
 /// - `--`：之后的所有参数（含形如选项的 token）一律作为问题文本。
-/// - 其它任何参数（包括 `-h`、`--help`、`--version`、未知的 `--model`）都按旧规则
-///   作为普通问题片段，不报错、不解析。
+/// - 其它任何参数（如未知的 `--model`）都按旧规则作为普通问题片段，不报错、不解析。
 ///
 /// 仅支持空格分隔的 `-i <path>` 形式；`-i=path`、`-ipath` 连写不识别，会按问题文本处理。
-fn parse_args(args: &[String]) -> Result<CliArgs, String> {
+fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut cli = CliArgs::default();
     let mut options_done = false;
     let mut iter = args.iter();
@@ -188,6 +206,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             continue;
         }
         match arg.as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
             "--" => options_done = true,
             "-i" | "--image" => {
                 let path = iter
@@ -204,7 +224,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             _ => cli.pieces.push(InputPiece::Text(arg.clone())),
         }
     }
-    Ok(cli)
+    Ok(CliAction::Run(cli))
 }
 
 /// 把问题片段按 argv 顺序渲染成最终问题文本；文本片段之间用单个空格连接（与旧版 `join(" ")` 一致）。
@@ -382,6 +402,55 @@ fn pick(zh: bool, zh_text: &'static str, en_text: &'static str) -> &'static str 
     if zh { zh_text } else { en_text }
 }
 
+/// 帮助文本按语言二选一；与模型面文案共用 `RATOM_LANG` 开关。
+fn help_text(zh: bool) -> String {
+    if zh {
+        "用法: ratom [-i <图片路径>]... [-f <文本文件路径>]... [问题...]\n\
+         \x20      echo \"<问题>\" | ratom\n\
+         \n\
+         选项:\n\
+         \x20 -h, --help             显示帮助并退出\n\
+         \x20 -V, --version          显示版本号并退出\n\
+         \x20 -i, --image <path>     附加图片输入，可重复\n\
+         \x20 -f, --file <path>      内联 UTF-8 文本文件，可重复\n\
+         \x20 --                     之后的所有参数都作为问题文本\n\
+         \n\
+         环境变量:\n\
+         \x20 RATOM_BASE_URL         OpenAI 兼容端点（默认本机 Ollama http://localhost:11434/v1）\n\
+         \x20 RATOM_API_KEY          端点密钥（本机 Ollama 可留空）\n\
+         \x20 RATOM_MODEL            模型名\n\
+         \x20 RATOM_LANG             zh 切中文文案，未设置为英文\n\
+         \x20 RATOM_THINKING         0 / false / off 关闭思考\n\
+         \x20 RATOM_MAX_TOKENS       正整数最大输出 token 数\n\
+         \x20 RATOM_EXTRA_JSON       端点专有顶层参数（非空 JSON 对象）\n\
+         \n\
+         更多用法见 CLI.md。"
+            .to_string()
+    } else {
+        "Usage: ratom [-i <image path>]... [-f <text file path>]... [question...]\n\
+         \x20      echo \"<question>\" | ratom\n\
+         \n\
+         Options:\n\
+         \x20 -h, --help             Print help and exit\n\
+         \x20 -V, --version          Print version and exit\n\
+         \x20 -i, --image <path>     Attach an image input, repeatable\n\
+         \x20 -f, --file <path>      Inline a UTF-8 text file, repeatable\n\
+         \x20 --                     Treat all remaining arguments as question text\n\
+         \n\
+         Environment:\n\
+         \x20 RATOM_BASE_URL         OpenAI-compatible endpoint (default: local Ollama http://localhost:11434/v1)\n\
+         \x20 RATOM_API_KEY          API key (can be empty for local Ollama)\n\
+         \x20 RATOM_MODEL            Model name\n\
+         \x20 RATOM_LANG             zh for Chinese text, English otherwise\n\
+         \x20 RATOM_THINKING         0 / false / off disables thinking\n\
+         \x20 RATOM_MAX_TOKENS       Positive integer upper bound on output tokens\n\
+         \x20 RATOM_EXTRA_JSON       Endpoint-specific top-level parameters (non-empty JSON object)\n\
+         \n\
+         See CLI.md for more."
+            .to_string()
+    }
+}
+
 /// 选项解析错误的双语终端提示。
 fn parse_error_text(zh: bool, message: &str) -> String {
     if zh {
@@ -516,10 +585,17 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    fn parse_run(args: &[&str]) -> CliArgs {
+        let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        match parse_args(&args).unwrap() {
+            CliAction::Run(cli) => cli,
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
     #[test]
     fn parse_legacy_positionals_keep_space_join_order() {
-        let args = ["列出", "当前", "目录"].map(String::from);
-        let cli = parse_args(&args).unwrap();
+        let cli = parse_run(&["列出", "当前", "目录"]);
         assert_eq!(
             cli.pieces,
             vec![
@@ -533,8 +609,7 @@ mod tests {
 
     #[test]
     fn parse_image_and_file_options_are_repeatable_and_ordered() {
-        let args = ["-i", "a.png", "-f", "b.md", "问一句", "--image", "c.jpg"].map(String::from);
-        let cli = parse_args(&args).unwrap();
+        let cli = parse_run(&["-i", "a.png", "-f", "b.md", "问一句", "--image", "c.jpg"]);
         assert_eq!(
             cli.images,
             vec![PathBuf::from("a.png"), PathBuf::from("c.jpg")]
@@ -550,16 +625,37 @@ mod tests {
 
     #[test]
     fn parse_long_options_accepted() {
-        let args = ["--image", "x.png", "--file", "y.txt"].map(String::from);
-        let cli = parse_args(&args).unwrap();
+        let cli = parse_run(&["--image", "x.png", "--file", "y.txt"]);
         assert_eq!(cli.images, vec![PathBuf::from("x.png")]);
         assert_eq!(cli.pieces, vec![InputPiece::File(PathBuf::from("y.txt"))]);
     }
 
     #[test]
+    fn parse_help_and_version_actions() {
+        for arg in ["-h", "--help"] {
+            assert_eq!(
+                parse_args(&[arg.to_string()]).unwrap(),
+                CliAction::Help,
+                "{arg} 应触发帮助"
+            );
+        }
+        for arg in ["-V", "--version"] {
+            assert_eq!(
+                parse_args(&[arg.to_string()]).unwrap(),
+                CliAction::Version,
+                "{arg} 应触发版本输出"
+            );
+        }
+        // 与其它参数混排时同样生效，不进入问题文本。
+        assert_eq!(
+            parse_args(&["-f", "a.md", "--help"].map(String::from)).unwrap(),
+            CliAction::Help
+        );
+    }
+
+    #[test]
     fn parse_double_dash_makes_everything_positional() {
-        let args = ["--", "-i", "x.png", "--file", "y.txt", "-h"].map(String::from);
-        let cli = parse_args(&args).unwrap();
+        let cli = parse_run(&["--", "-i", "x.png", "--file", "y.txt", "-h", "--version"]);
         assert!(cli.images.is_empty());
         assert_eq!(
             cli.pieces,
@@ -569,23 +665,23 @@ mod tests {
                 InputPiece::Text("--file".into()),
                 InputPiece::Text("y.txt".into()),
                 InputPiece::Text("-h".into()),
+                InputPiece::Text("--version".into()),
             ]
         );
     }
 
     #[test]
     fn parse_unknown_flags_remain_question_text() {
-        // 向后兼容：--help / -h / --version / 未知 --model 都不解析。
-        let args = ["--help", "-h", "--version", "--model", "qwen"].map(String::from);
-        let cli = parse_args(&args).unwrap();
+        // 向后兼容：未知的 --model / --base-url / --zh 仍拼成问题文本。
+        let cli = parse_run(&["--model", "qwen", "--base-url", "http://x", "--zh"]);
         assert_eq!(
             cli.pieces,
             vec![
-                InputPiece::Text("--help".into()),
-                InputPiece::Text("-h".into()),
-                InputPiece::Text("--version".into()),
                 InputPiece::Text("--model".into()),
                 InputPiece::Text("qwen".into()),
+                InputPiece::Text("--base-url".into()),
+                InputPiece::Text("http://x".into()),
+                InputPiece::Text("--zh".into()),
             ]
         );
     }

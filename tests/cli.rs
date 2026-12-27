@@ -466,3 +466,60 @@ async fn cli_extra_json_reserved_key_exits_one() {
         "保留键 model 应被拒绝并点名: {stderr}"
     );
 }
+
+#[test]
+fn cli_help_and_version_exit_zero_without_network() {
+    let dir = temp_dir("help-version");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    for (flag, expect) in [
+        ("--help", "Usage: ratom"),
+        ("-h", "Usage: ratom"),
+        ("--version", env!("CARGO_PKG_VERSION")),
+        ("-V", env!("CARGO_PKG_VERSION")),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ratom"))
+            .arg(flag)
+            .current_dir(&dir)
+            .env("RATOM_BASE_URL", "http://127.0.0.1:1/v1")
+            .env("RATOM_LANG", "en")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{flag} 应退出 0");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expect),
+            "{flag} 输出应包含 {expect}: {stdout}"
+        );
+        assert!(
+            !stdout.contains("Question:"),
+            "{flag} 不应把参数当问题发给模型: {stdout}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_help_follows_lang_env() {
+    let dir = temp_dir("help-zh");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ratom"))
+        .arg("--help")
+        .current_dir(&dir)
+        .env("RATOM_LANG", "zh")
+        .env("RATOM_BASE_URL", "http://127.0.0.1:1/v1")
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("用法: ratom"), "中文帮助应含用法: {stdout}");
+    assert!(
+        stdout.contains("-V, --version"),
+        "中文帮助应列出版本选项: {stdout}"
+    );
+}
