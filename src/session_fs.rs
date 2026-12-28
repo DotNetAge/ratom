@@ -28,8 +28,8 @@ use crate::hook::LoopHook;
 use crate::message::{Message, Usage};
 use crate::runtime::RunId;
 use crate::session::{
-    ContextPolicy, Identity, Origin, Prefix, Rewind, Session, SessionId, SessionState, Turn,
-    TurnStart, UsageLedger, WindowState,
+    ContextPolicy, Identity, Origin, Prefix, RefMode, RefNode, RefStatus, Rewind, Session,
+    SessionId, SessionState, Turn, TurnStart, UsageLedger, WindowState,
 };
 
 // ───────────────────────────── 目录 ─────────────────────────────
@@ -186,7 +186,8 @@ impl FileSessionStore {
         for (seq, msg) in prefix.messages.iter().enumerate() {
             lines.push(json!({"t": "msg", "seq": seq as u64, "m": strip(msg)}).to_string());
         }
-        write_new(&path, &lines, true)?;
+        // 新文件继承父线的落盘策略：关掉 fsync 的宿主不该在分叉处被偷偷 fsync 一次。
+        write_new(&path, &lines, from.fsync)?;
 
         let mut usage = String::new();
         for t in &prefix.turns {
@@ -195,7 +196,7 @@ impl FileSessionStore {
         }
         let usage_file = self.usage_path(&id);
         let usage_lines: Vec<String> = usage.lines().map(str::to_string).collect();
-        write_new(&usage_file, &usage_lines, true)?;
+        write_new(&usage_file, &usage_lines, from.fsync)?;
 
         from.append_fork_record(&id, prefix.end_seq)?;
         FileSession::open_at(path)
@@ -280,6 +281,7 @@ impl FileSession {
         let mut messages = Vec::new();
         let mut base = 0;
         let mut brief = None;
+        let mut refs: Vec<Arc<RefNode>> = Vec::new();
         let mut origin = None;
 
         if path.exists() {
@@ -320,7 +322,12 @@ impl FileSession {
                             .and_then(Value::as_str)
                             .map(Arc::<str>::from);
                     }
-                    _ => {} // fork/ref 及不认识的记录一律忽略
+                    Some("ref") => {
+                        if let Some(node) = read_ref(&rec) {
+                            refs.push(Arc::new(node));
+                        }
+                    }
+                    _ => {} // fork 及不认识的记录一律忽略
                 }
             }
         }
@@ -330,7 +337,7 @@ impl FileSession {
         state.restore(
             messages.len() as u64,
             turns,
-            WindowState { base, brief },
+            WindowState { base, brief, refs },
             UsageLedger {
                 last_prompt_tokens: None,
                 spent,
@@ -426,6 +433,31 @@ impl FileSession {
             "brief": window.brief.as_deref(),
         });
         append_line(&self.path, &line.to_string(), self.fsync)
+    }
+
+    /// 追加一条 `ref` 记录并同步到内存视图（§4.4）：把一段 `seq` 区间在请求视图里
+    /// 换成摘要或占位。宿主编排 join 后回灌子会话内容、或压掉一段旧区间时用。
+    pub fn append_ref(&mut self, node: RefNode) -> Result<(), Error> {
+        let line = json!({
+            "t": "ref", "v": 1, "at": now_ms(),
+            "span": [node.span.0, node.span.1],
+            "into": node.into.as_str(),
+            "mode": match node.mode {
+                RefMode::Summary => "summary",
+                RefMode::Reference => "reference",
+                RefMode::Inline => "inline",
+            },
+            "summary": node.summary.as_deref(),
+            "status": match node.status {
+                RefStatus::Ok => "ok",
+                RefStatus::Pending => "pending",
+                RefStatus::Failed => "failed",
+            },
+        });
+        self.ensure_open()?;
+        append_line(&self.path, &line.to_string(), self.fsync)?;
+        self.state.push_ref(node);
+        Ok(())
     }
 
     /// 父线留一条 `fork` 记录，指向派生的子会话。
@@ -728,6 +760,31 @@ fn derived_lines(path: &Path, keep: u64) -> Result<Vec<String>, Error> {
         }
     }
     Ok(out)
+}
+
+/// 解析一条 `ref` 记录（§4.4）。区间为空或缺 `into` 的记录无从替换，丢弃。
+fn read_ref(rec: &Value) -> Option<RefNode> {
+    let start = rec["span"][0].as_u64()?;
+    let end = rec["span"][1].as_u64()?;
+    let into = rec.get("into").and_then(Value::as_str)?;
+    if end <= start {
+        return None;
+    }
+    Some(RefNode {
+        span: (start, end),
+        into: SessionId::from_string(into),
+        mode: match rec.get("mode").and_then(Value::as_str) {
+            Some("reference") => RefMode::Reference,
+            Some("inline") => RefMode::Inline,
+            _ => RefMode::Summary,
+        },
+        summary: rec.get("summary").and_then(Value::as_str).map(Arc::from),
+        status: match rec.get("status").and_then(Value::as_str) {
+            Some("pending") => RefStatus::Pending,
+            Some("failed") => RefStatus::Failed,
+            _ => RefStatus::Ok,
+        },
+    })
 }
 
 /// 首行即 `open` 事件（§4.1）：只看第一行，不把整个文件读进内存。

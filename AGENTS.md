@@ -44,7 +44,7 @@
 - **起点两形态**：续聊 = `load()` 经视图裁剪 + `ask`，起点只有一个来源；接续未提交轮 = `Agent::resume(msgs)`，其已提交部分 MUST 与会话前缀一致，否则 `Error::State`——校验在驱动侧做，`exec_loop` 不带前缀校验。历史首条为 `system` 时宿主 MUST NOT 再调 `.system(...)`；落盘 MUST 清空 `reasoning`，或宿主全局设 `.echo_reasoning(false)`。
 - **文件会话的两个目录不许合并**：档案根（`FileSessionStore` 持有，默认 `<cwd>/.agents/sessions`）与工作区（`Session::workspace` / 写进 `open` 记录）是两件事，`create(sponsor, responder, workspace, origin)` 分开传。把档案根当工作区写会让 `Glob` 扫到自己的对话记录、让工具在错误目录执行。同一 `<id>` 单写者：`append` 追加、`rewind` 整文件重写，并发写互相覆盖，跨进程串行化归宿主；`.agents/sessions` 的忽略规则只写进 `.agents/.gitignore`，NEVER 动项目根文件。
 
-- **用量与轮次不进消息线**：`Usage` NEVER 写进消息行或上行请求（OpenAI 协议里它是响应顶层对象，写进去还会被下一次请求计入 `prompt_tokens`）。`UsageLedger`（`last_prompt_tokens` / `spent`）与只读 `Turn` 挂在会话上；`spent` 含丢弃轮，故 `Σ turn.usage ≤ spent`。上下文压缩只前移 `window().base` 游标，NEVER 删改历史行、NEVER 由库生成摘要内容。
+- **用量与轮次不进消息线**：`Usage` NEVER 写进消息行或上行请求（OpenAI 协议里它是响应顶层对象，写进去还会被下一次请求计入 `prompt_tokens`）。`UsageLedger`（`last_prompt_tokens` / `spent`）与只读 `Turn` 挂在会话上；`spent` 含丢弃轮，故 `Σ turn.usage ≤ spent`。上下文压缩只前移 `window().base` 游标，NEVER 删改历史行、NEVER 由库生成摘要内容。`ref` 节点同理只替换请求视图，`span` 是半开区间、`status` 缺省 `ok`；库只渲染摘要文本或一句占位指针，NEVER 递归读子会话文件（展开预算归宿主）。
 - **钩子装配者归驱动者**：带会话时钩子由 `Session` 装配（`hooks()` + `.hook(h)`），宿主 MUST NOT 再往 `Agent` 上叠第二层；`HookResult::Append` 的消息同样 `MessageAppended` 并计入提交。只直连 `Agent` 时钩子由调用方装配。
 - `message_appended` 只覆盖本次运行新产生的消息（assistant / tool / 图片 user）；起始上下文（`system?` + 历史 + 首问）不广播，问人路径不为其补发，`role=tool` 消息由宿主补答复时追加。会话跳过 `Role::System` 只有一处：驱动者提交时（`commit_segments`）——system 每轮由驱动方重建，不入会话；存储实现不重复过滤，绕过 `Session::run` 直接 `append` 的调用方自己负责。成功路径 `Outcome::messages()`、失败路径 `Failure::messages()` 与 `Event::Complete` 是同一份快照；示例、指南、技能 NEVER 示范「只在成功分支落盘、失败即丢历史」的会话实现。行为判据见 `tests/session_persistence.rs` 与 `examples/session.rs`。
 

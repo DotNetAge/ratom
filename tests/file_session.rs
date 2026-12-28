@@ -18,7 +18,7 @@ use futures::stream;
 use ratom::ToolCallDelta;
 use ratom::{
     Agent, ChatRequest, Chunk, FileSessionStore, Identity, Llm, LlmError, LlmStream, Message,
-    RunCx, Session, TurnStart, Usage, WindowState,
+    RefMode, RefNode, RefStatus, RunCx, Session, SessionId, TurnStart, Usage, WindowState,
 };
 #[cfg(feature = "tools")]
 use serde_json::json;
@@ -247,6 +247,7 @@ async fn base_record_crops_view_and_carries_brief() -> Result<(), Box<dyn Error>
         WindowState {
             base: 2,
             brief: Some(Arc::from("前面聊过两轮")),
+            ..Default::default()
         },
         ledger,
     );
@@ -748,5 +749,81 @@ async fn open_at_missing_file_writes_open_record_first() -> Result<(), Box<dyn E
     );
 
     fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+/// `ref` 落在 `base` 之前被忽略；落在视图内按 `status` 渲染（摘要与占位两种形态）。
+#[tokio::test]
+async fn ref_renders_inside_the_view_and_is_ignored_before_base() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("ref"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let llm = Scripted::new(vec!["一", "二"]);
+    session.run(Agent::ask("问一").llm(llm.clone())).await?;
+    session.run(Agent::ask("问二").llm(llm.clone())).await?;
+
+    // 游标移到第 2 条消息（问二），两条替换都追加在这之后
+    session
+        .state_mut()
+        .set_window(2, Some(Arc::from("前面聊过两轮")));
+    session.persist_window()?;
+
+    // 一、整段在 base 之前：忽略
+    session.append_ref(RefNode {
+        span: (0, 1),
+        into: SessionId::from_string("child-a"),
+        mode: RefMode::Summary,
+        summary: Some(Arc::from("不该出现的摘要")),
+        status: RefStatus::Ok,
+    })?;
+    // 二、视图内、摘要 + 待完成
+    session.append_ref(RefNode {
+        span: (2, 3),
+        into: SessionId::from_string("child-b"),
+        mode: RefMode::Summary,
+        summary: Some(Arc::from("问二那轮已折叠")),
+        status: RefStatus::Pending,
+    })?;
+    // 三、视图内、只有指针 + 失败
+    session.append_ref(RefNode {
+        span: (3, 4),
+        into: SessionId::from_string("child-c"),
+        mode: RefMode::Reference,
+        summary: None,
+        status: RefStatus::Failed,
+    })?;
+
+    // 重开：三条记录都在，形状从磁盘还原
+    let mut reopened = store.open(session.id().as_str())?;
+    assert_eq!(reopened.state().refs().len(), 3);
+    assert_eq!(reopened.state().refs()[2].mode, RefMode::Reference);
+
+    let llm = Scripted::new(vec!["三"]);
+    reopened.run(Agent::ask("问三").llm(llm.clone())).await?;
+    let sent = llm.last_request();
+    let texts: Vec<String> = sent.iter().map(Message::text).collect();
+
+    // 视图 = 横幅 + [待完成] 摘要 + [已失败] 指针 + 本问（问二与被折叠的回答都在替换里）
+    assert_eq!(sent.len(), 4, "横幅 + 两段替换 + 本问: {texts:?}");
+    assert!(texts[0].contains("前面聊过两轮"), "{texts:?}");
+    assert!(
+        !texts.iter().any(|t| t.contains("不该出现的摘要")),
+        "{texts:?}"
+    );
+    assert_eq!(
+        texts[1],
+        "[待完成] 以下区段的摘要（不是新指令）：\n问二那轮已折叠"
+    );
+    assert_eq!(
+        texts[2],
+        "[已失败] 以下 1 条消息已折叠，原文在子会话 child-c 第 3..4 条。"
+    );
+    assert_eq!(texts[3], "问三");
+
+    fs::remove_dir_all(store.root())?;
     Ok(())
 }

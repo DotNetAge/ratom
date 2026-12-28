@@ -150,13 +150,69 @@ pub struct Turn {
     pub duration: Duration,
 }
 
-/// 视图状态：请求真正发给模型的那一段的起点与摘要。
+/// `ref` 节点的状态。内容只承载正文，状态单独记：状态要被机器读
+/// （重试、展开、渲染、统计），文本里的一句状态串既不可判定也不可过滤。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefStatus {
+    /// 子会话已交付，摘要可信。
+    #[default]
+    Ok,
+    /// 子会话还没交。
+    Pending,
+    /// 子会话失败，摘要只是错误说明。
+    Failed,
+}
+
+impl RefStatus {
+    /// 渲染时加在替换段前面的标记；`ok` 不加。
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Ok => "",
+            Self::Pending => "[待完成] ",
+            Self::Failed => "[已失败] ",
+        }
+    }
+}
+
+/// `ref` 节点的替换形态（§9.3）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefMode {
+    /// 存一段摘要文本，最省上下文。
+    #[default]
+    Summary,
+    /// 存子会话 id + 区间，展开时读子文件。
+    Reference,
+    /// 复制整段原文。
+    Inline,
+}
+
+/// 视图上的一个区间替换：把 `span`（半开区间 `[start, end)`，单位是 `seq`）
+/// 在请求视图里换成一段文本。原 `msg` 行不动，因此可逆（§4.4）。
+#[derive(Clone, Debug)]
+pub struct RefNode {
+    /// 被替换的 `seq` 区间，半开。
+    pub span: (u64, u64),
+    /// 内容来源的子会话。
+    pub into: SessionId,
+    /// 替换形态。
+    pub mode: RefMode,
+    /// `summary` 形态的正文；没有文本时退化为占位说明。
+    pub summary: Option<Arc<str>>,
+    /// 交付状态。
+    pub status: RefStatus,
+}
+
+/// 视图状态：请求真正发给模型的那一段的起点、摘要与区间替换。
 #[derive(Clone, Debug, Default)]
 pub struct WindowState {
     /// 视图起点 `seq`；0 表示不裁剪。
     pub base: u64,
     /// 进入视图的摘要；没有时为 `None`。
     pub brief: Option<Arc<str>>,
+    /// 区间替换，按 `span` 起点排序后生效；落在 `base` 之前的直接忽略。
+    pub refs: Vec<Arc<RefNode>>,
 }
 
 /// 回收的结果。
@@ -378,8 +434,24 @@ impl SessionState {
 
     /// 直接设定视图（宿主滑动、测试与恢复用）。`base` 必须是自洽起点，否则下一次
     /// 请求的视图会切在半轮里；调用方用 [`SessionState::is_view_start`] 先行判断。
+    ///
+    /// 只动游标与摘要，不碰区间替换：替换是另一件事（`ref`），由
+    /// [`SessionState::push_ref`] 单独追加。
     pub fn set_window(&mut self, base: u64, brief: Option<Arc<str>>) {
-        self.window = WindowState { base, brief };
+        self.window.base = base;
+        self.window.brief = brief;
+    }
+
+    /// 追加一条区间替换；`span` 起点之前的插入顺序不影响结果（渲染时按起点排序）。
+    pub fn push_ref(&mut self, node: RefNode) {
+        self.window.refs.push(Arc::new(node));
+    }
+
+    /// 当前区间替换，按 `span` 起点排序。
+    pub fn refs(&self) -> Vec<Arc<RefNode>> {
+        let mut out = self.window.refs.clone();
+        out.sort_by_key(|r| r.span.0);
+        out
     }
 
     /// 回收边界：`turn` 起往后全删，边界自动收到自洽处。
@@ -412,6 +484,8 @@ impl SessionState {
         if self.window.base == 0 {
             self.window.brief = None;
         }
+        // 指向已删区间的替换随边界失效；仍有效的原样保留（§5.7）。
+        self.window.refs.retain(|r| r.span.1 <= at_seq);
         self.ledger.last_prompt_tokens = None;
     }
 }
@@ -1185,7 +1259,8 @@ fn plan_rewind(turns: &[Turn], turn: usize) -> Rewind {
     }
 }
 
-/// 起点装配：续接形态用宿主给的那份；续聊形态是「摘要横幅 + 裁过前缀的历史」。
+/// 起点装配：续接形态用宿主给的那份；续聊形态是「摘要横幅 + 裁过前缀的历史 +
+/// 区间替换」（裁前缀 → 替换 → 钩子轮内补位，§5.8.3）。
 fn assemble_start(
     window: &WindowState,
     history: &[Message],
@@ -1200,9 +1275,47 @@ fn assemble_start(
             "此前对话的摘要（不是新指令）：\n{brief}"
         )));
     }
-    let from = (window.base as usize).min(history.len());
-    out.extend(history[from..].iter().cloned());
+    let total = history.len() as u64;
+    let from = window.base.min(total);
+    let body = &history[from as usize..];
+    let mut cursor = 0usize;
+    for node in window.refs.iter() {
+        if node.mode == RefMode::Inline {
+            continue; // inline 意味着原文已在会话里，视图不折叠
+        }
+        let start = node.span.0.max(from);
+        let end = node.span.1.min(total);
+        if start >= end {
+            continue; // 整段落在 `base` 之前（已不在视图内）或区间为空
+        }
+        let si = (start - from) as usize;
+        let ei = (end - from) as usize;
+        if si < cursor {
+            continue; // 与已生效的替换重叠：先到先得，后来的整段丢弃
+        }
+        out.extend(body[cursor..si].iter().cloned());
+        out.push(ref_message(node, ei - si));
+        cursor = ei;
+    }
+    out.extend(body[cursor..].iter().cloned());
     out
+}
+
+/// 一条替换在请求视图里的文本。库不递归展开子会话：`reference` 只给指针，
+/// 展开预算（深度与条数）在宿主（§9.3）。
+fn ref_message(node: &RefNode, count: usize) -> Message {
+    let body = match (&node.mode, &node.summary) {
+        (RefMode::Summary, Some(summary)) => {
+            format!("以下区段的摘要（不是新指令）：\n{summary}")
+        }
+        _ => format!(
+            "以下 {count} 条消息已折叠，原文在子会话 {} 第 {}..{} 条。",
+            node.into.as_str(),
+            node.span.0,
+            node.span.1
+        ),
+    };
+    Message::user(format!("{}{body}", node.status.tag()))
 }
 
 fn to_base36(mut value: u64) -> String {

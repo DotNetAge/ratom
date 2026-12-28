@@ -79,8 +79,8 @@ pub use runtime::{Registry, RunHandle, Status};
 pub use runtime::{RunId, new_run_id};
 pub use session::{
     CommitTracker, ContextPolicy, DEFAULT_CONTEXT_LIMIT, DEFAULT_PRESSURE_AT, Identity,
-    MemorySession, Origin, Prefix, Pressure, Rewind, Segment, Session, SessionFuture, SessionId,
-    SessionState, Slide, Turn, TurnStart, UsageLedger, WindowState,
+    MemorySession, Origin, Prefix, Pressure, RefMode, RefNode, RefStatus, Rewind, Segment, Session,
+    SessionFuture, SessionId, SessionState, Slide, Turn, TurnStart, UsageLedger, WindowState,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use session_fs::{FileSession, FileSessionStore};
