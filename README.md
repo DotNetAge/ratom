@@ -11,7 +11,7 @@ What I wanted was not another heavyweight framework, but an Agent Harness small 
 [![rust: 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://github.com/DotNetAge/ratom)
 [![target: wasm32](https://img.shields.io/badge/wasm32--unknown--unknown-supported-green.svg)](#webassembly)
 
-[Usage guide](docs/USAGE.md) · [Tool guide](docs/TOOL_GUIDE.md) · [Hook guide](docs/HOOK_GUIDE.md) · [CLI](CLI.md) · [Design](docs/DESIGN.md) · [简体中文](README.zh-CN.md)
+[Usage guide](docs/USAGE.md) · [Tool guide](docs/TOOL_GUIDE.md) · [Hook guide](docs/HOOK_GUIDE.md) · [CLI](CLI.md) · [简体中文](README.zh-CN.md)
 
 ```console
 $ brew install DotNetAge/ratom/ratom

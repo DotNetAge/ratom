@@ -1,7 +1,7 @@
 # ratom AGENTS
 
 适用对象：在本仓库读写代码、文档、技能的 LLM。每条规则每次改动都生效，无例外。
-事实来源优先级：`src/` > `DESIGN.md` > 指南 / 技能。引用默认值、文案、事件顺序前先读 `src/`；无据推断必须标注「猜测」。`skill` 机制在内核（`src/skill.rs`），native 下默认按 `.agents/skills` → `~/.agents/skills` 发现，宿主注入 `SkillRegistry` 即覆盖；`mcp` 只解析社区配置清单并提供扩展点，不启动服务；**内核没有「子代理」**，派发/收集/编排归应用层（`DESIGN.md` §九）。
+事实来源优先级：`src/` > `DESIGN.md` > 指南 / 技能。引用默认值、文案、事件顺序前先读 `src/`；无据推断必须标注「猜测」。`skill` 机制在内核（`src/skill.rs`），native 下默认按 `.agents/skills` → `~/.agents/skills` 发现，宿主注入 `SkillRegistry` 即覆盖；`mcp` 只解析社区配置清单并提供扩展点，不启动服务；**内核没有执行型子代理**：`subagent` 是声明式工具，只把 `DelegateRequest` 交宿主，调度与执行仍归宿主（`DESIGN.md` §九；已拍板，待实施）。
 
 ## 1. 上下文不可变（最高优先级）
 
@@ -11,20 +11,20 @@
 
 ## 2. 设计红线
 
-- 功能范围与公开 API 以 `DESIGN.md` 为准，不擅自扩张；新增公开能力先更新 `DESIGN.md` 再实现。
-- 内核只做 ReAct 编排（调模型 → 执行工具 → 回传结果 → 再思考）；NEVER 加入会话存储实现、上下文压缩、RAG、沙箱、通用并发调度、多 Provider。三处已拍板例外：单轮连续只读工具批处理并发（`DESIGN.md` §3.5、`DESIGN-TOOLS.md` §10.4）、瞬时故障重发（`DESIGN.md` §3.4，判定与重发在核内，退避与等待在宿主）、`Session` 作为 core 内置协议（`DESIGN.md` §六，只定 trait + 内存实现，落盘/寻址由宿主实现）。
+- 功能范围与公开 API 以 `DESIGN.md` 为准，不擅自扩张；新增公开能力先更新 `DESIGN.md` 再实现。**设计文档是内部文件**：`docs/DESIGN*.md` 已在 `.gitignore` 中、不入库不公开，对外以 `README.md` / `USAGE.md` / `TOOL_GUIDE.md` / `HOOK_GUIDE.md` / `CLI.md` 为准；代码改完 MUST 同步 `README.md` 与 `README.zh-CN.md`，且 NEVER 让对外文档链接到 `docs/DESIGN*.md`。
+- 内核只做 ReAct 编排（调模型 → 执行工具 → 回传结果 → 再思考）；NEVER 加入会话存储实现、上下文压缩、RAG、沙箱、通用并发调度、多 Provider。四处已拍板例外：单轮连续只读工具批处理并发（`DESIGN.md` §3.5、`DESIGN-TOOLS.md` §10.4）、瞬时故障重发（`DESIGN.md` §3.4，判定与重发在核内，退避与等待在宿主）、`Session` 作为 core 内置协议与驱动者（`DESIGN.md` §六、`DESIGN-SESSION.md`，只定 trait + 内存实现 + 视图游标，落盘与摘要内容由宿主实现）、委派单据与声明式 `subagent` 工具（`DESIGN.md` §九，只上交请求，不排先后、不 join、不重试；已拍板待实施）。
 - 单一 `Message` 贯穿全链路；只内置 OpenAI 兼容 HTTP SSE 一种协议；流式是唯一 LLM 路径，自定义 `Llm` MUST 产出 `Chunk::Done`。
 - NEVER 引入可变全局状态、哨兵错误、`any` 载荷、tokio 公开类型。允许的例外只有两类，且 MUST 就地注释说明为何不构成可变全局状态：不可变的进程级缓存（`transport::native` 的 `OnceLock<Client>`）、无副作用的原子计数（`runtime` 的 run id 兜底序号）。
 - `any` 载荷的唯一窄口径例外：`ModelParams.extra`（`BTreeMap<String, serde_json::Value>`）仅用于透传请求体顶层的端点专有/未类型化键（如 Ollama `/v1` 的 `reasoning_effort`、原生 `/api/chat` 的 `think`/`keep_alive`），平铺进请求体，键是否生效由端点决定；保留键黑名单 `RESERVED_WIRE_KEYS`（与 `WireRequest` 字段一一对应）在发送前本地拒绝，默认空 map 不产生任何键、请求体与旧版逐键等价；不得借此承载业务参数或嵌套载荷（`DESIGN.md` 决策 17）。
 - 核心依赖仅 `futures` / `serde` / `serde_json` / `async-trait` / `web-time` / `getrandom`；新增依赖 MUST 同步 `DESIGN.md` 7.3。
-- 三个 feature 及其边界（`default = ["openai", "control"]`，`tools` 默认关闭）：`openai` 只覆盖 `reqwest` 与 wasm 绑定；`control` 只覆盖 `Registry` / `RunHandle` / `Status` / `Agent::registry()`；`tools` 覆盖参考工具集（9 个：六个文件工具、`task_write`/`task_list`、`ask_user`）、`Toolkit`、`tools::limits`/`memory`/`task`/`ask_user`/`toolkit`/`file` 与 native 可选依赖 `regex`/`globset`/`image`（`tools::error`/`hash`/`state`/`path` 与 `Bash` 能力补齐不随 feature 门控；`skill` 默认发现与 `mcp` 清单解析随内核无条件编译，文件发现仅 native）。`tokio` NEVER 进任何 feature（Bash 与图片读取必需）。任何 feature 组合（`""` / `control` / `openai` / `tools` / 全开含 `tools`）MUST 编译零 error 零 warning，关闭 `openai` 时 `run()` 未注入 `Llm` MUST 返回 `Error::Config`（不得静默降级）。
+- 三个 feature 及其边界（`default = ["openai", "control"]`，`tools` 默认关闭）：`openai` 只覆盖 `reqwest` 与 wasm 绑定；`control` 只覆盖 `Registry` / `RunHandle` / `Status` / `Agent::registry()`；`tools` 覆盖参考工具集（10 个：六个文件工具、`task_write`/`task_list`、`ask_user`、`subagent`；`subagent` 不进任何预设）、`Toolkit`、`tools::limits`/`memory`/`task`/`ask_user`/`toolkit`/`file` 与 native 可选依赖 `regex`/`globset`/`image`（`tools::error`/`hash`/`state`/`path` 与 `Bash` 能力补齐不随 feature 门控；`skill` 默认发现与 `mcp` 清单解析随内核无条件编译，文件发现仅 native）。`tokio` NEVER 进任何 feature（Bash 与图片读取必需）。任何 feature 组合（`""` / `control` / `openai` / `tools` / 全开含 `tools`）MUST 编译零 error 零 warning，关闭 `openai` 时 `run()` 未注入 `Llm` MUST 返回 `Error::Config`（不得静默降级）。
 - 事件 MUST 经 `emit_with` 按需构造：没有 `on_event` 观察者时闭包不执行、事件不构造。NEVER 先把事件与 payload 克隆好再判断有没有观察者。
 - native 专属 MUST `cfg` 隔离（`tools::Bash`、`skill::fs`、`mcp` 文件发现仅 native）；改动后 wasm 目标 MUST 可编译。
-- 参考工具集（文件/任务/提问三类）规格以 `DESIGN-TOOLS.md` 为准，模型可见工具名 9 个新增 + 既有 `bash`，另有内核 `skill`，且 MUST 零内核感知：不新增事件、不改 ReAct 状态机、不引入全局状态；除 `DESIGN-TOOLS.md` §2.7（读图 user 消息）、§10.3（结果兜底）、§10.4（只读并发）三处已拍板内核扩展外，不改内核语义。工具状态 MUST 由宿主注入（`FileState` / `PermissionPolicy` / `TaskStore` / `SkillRegistry`），NEVER 引入包级可变全局表（Go 侧 `sync.Map` 那类写法在 ratom 里禁止）。**所有工具**（含内核 `skill`、内置工具与自定义工具）的 `Err` 与不完整成功回执 MUST 自带下一步指引，只陈述失败事实视为缺陷；`Err` MUST 经 `tools::error` 模板构造；参数名解析 MUST 经 `tools::args::normalize_args`，全层级（顶层与嵌套对象、数组内对象）兼容大驼峰 / 小驼峰 / 下划线 / 连字符 / 全小写 / 全大写，精确匹配优先，未知键 MUST 走 `tools::error::unknown_param` 柔性引导，不得静默忽略。
+- 参考工具集（文件/任务/提问/委派四类，当前落地 9 个；委派类 `subagent` 已拍板待实施，规格见 `DESIGN-TOOLS.md` §八）规格以 `DESIGN-TOOLS.md` 为准，模型可见工具名 9 个新增 + 既有 `bash`，另有内核 `skill`，且 MUST 零内核感知：不新增事件、不改 ReAct 状态机、不引入全局状态；除 `DESIGN-TOOLS.md` §2.7（读图 user 消息）、§10.3（结果兜底）、§10.4（只读并发）三处已拍板内核扩展外，不改内核语义。工具状态 MUST 由宿主注入（`FileState` / `PermissionPolicy` / `TaskStore` / `SkillRegistry`），NEVER 引入包级可变全局表（Go 侧 `sync.Map` 那类写法在 ratom 里禁止）。**所有工具**（含内核 `skill`、内置工具与自定义工具）的 `Err` 与不完整成功回执 MUST 自带下一步指引，只陈述失败事实视为缺陷；`Err` MUST 经 `tools::error` 模板构造；参数名解析 MUST 经 `tools::args::normalize_args`，全层级（顶层与嵌套对象、数组内对象）兼容大驼峰 / 小驼峰 / 下划线 / 连字符 / 全小写 / 全大写，精确匹配优先，未知键 MUST 走 `tools::error::unknown_param` 柔性引导，不得静默忽略。
 
 ## 3. 行为契约（逐字固定，禁止擅改）
 
-- 事件：13 种变体、`StopReason`（六值）、事件顺序以 `DESIGN.md` §3.6 为基线（正常轮 / 最终轮 / 问人 / 错误四条路径）。事件只承载本次事务的动态流：起始历史不广播，且没有全量快照事件。
+- 事件：14 种变体、`StopReason`（八值）、事件顺序以 `DESIGN.md` §3.6 为基线（正常轮 / 最终轮 / 问人 / 错误四条路径）。事件只承载本次事务的动态流：起始历史不广播，且没有全量快照事件。
 - **文案在每套 pack 内逐字固定**（`docs/DESIGN-LANG.md`）：模型面文本有 `Zh` / `En` 两套 pack，`Agent::use_zh()` 切换，不调用即 `En`。任一文案改动 MUST 同时更新两套 pack 与本条。两套清单如下，逐字不得改动。
   - `Zh` pack：`工具执行失败: <err>`；`ratom: 未注册工具 "<name>"`；`工具执行失败: 参数解析失败: <原因>`；`[输出超过 262144 字节上限，已截断，丢弃 N 字节]`；`工具调用未执行: 会话在结果返回前中断`；`命令退出码 <code>`（Bash 首行，其后换行附完整输出，再经 `tools::error::command_failed` 追加原因与下一步）；`skill` 的成功回执 `[可用资源：…]` / `[资源基准：…]` / `[可用工具：…]`；截断标记 `…已截断 {n} 字符；请缩小范围后重试…`。
   - `En` pack：`Tool failed: <err>`；`ratom: tool is not registered "<name>"`；`Tool failed: could not parse arguments: <reason>`；`[output exceeded the 262144-byte limit and was truncated; dropped N byte(s)]`（N 为 1 用单数 `byte`，其余 `bytes`，经 `lang::en_plural` 取）；`tool call not executed: the session was interrupted before the result arrived`；`Command exited with code <code>`；`skill` 回执 `[Available resources: …]` / `[Resource base: …]` / `[Available tools: …]`；截断标记 `…truncated {n} characters; narrow the range and retry…`。
@@ -34,16 +34,17 @@
 - 硬上限常量：SSE 单行 `MAX_BUFFER = 1 MiB`（超限 `LlmError::Protocol` 并中止解码）、HTTP 错误体 `ERROR_BODY_LIMIT = 4 KiB`（边读边丢）、单轮工具调用 `MAX_TOOL_CALLS_PER_TURN = 64`、单条工具结果 `TOOL_RESULT_MAX_CHARS = 25000` 字符（头尾保留；内置工具字符预算 20000 MUST 低于它）。前三条都不可放宽成「读完整段再截断」。
 - 配置优先级：builder > 环境变量 `RATOM_BASE_URL` / `RATOM_API_KEY` / `RATOM_MODEL`（空串视为未设置）> 默认值。
 - 注入 `OpenAi`：模型名取 `ChatRequest.model`；`enable_thinking` 取 `OpenAi` 自身 `.thinking()`；`reasoning_content` 回传取 `.echo_reasoning()`（默认开启）。
-- `Outcome` 两态（`Answer` / `Stopped{reason, request, detail, ...}`）、`Tool::execute -> Result<ToolResult, BoxError>` 与 `ToolResult{text, images, request}`、`Session` trait 六成员、`ExternalInputRequest` / `ExternalReply`（回答二值：`approved` 真/假，取消归入假）、`Error` 变体、`Failure` 的 `error()` / `messages()` / `into_parts()` 语义、`StopReason` 语义禁止随意增删。
+- `Outcome` 两态（`Answer` / `Stopped{reason, request, detail, ...}`）、`Tool::execute -> Result<ToolResult, BoxError>` 与 `ToolResult{text, images, request}`（`request: Option<ExternalRequest>`，`Input` / `Delegate` 两态）、`Session` trait 成员（`id` / `sponsor` / `responder` / `workspace` / `usages` / `turns` / `window` / `hooks` / `append` / `load` / `rewind` / `prefix_upto` / `run`）、`ExternalInputRequest` / `DelegateRequest` / `ExternalReply`（回答二值：`approved` 真/假，取消归入假）、`Error` 变体、`Failure` 的 `error()` / `messages()` / `into_parts()` 语义、`StopReason` 语义禁止随意增删。
 - 失败 MUST 携带上下文：`run()` / `exec_loop()` 的 Err 类型是 `Failure`（`Error` + 中断时的 `Arc<[Message]>`），收尾路径 MUST 与 `Event::Complete` 共用同一份 `Arc`；配置阶段失败给空上下文。`impl From<Failure> for Error` MUST 保留，否则下游 `?` 全线编译失败。
 - **tool 配对**：每次请求前 MUST 调 `normalize_tool_pairs` 重排副本（assistant 后紧跟同 id 的 tool 结果、缺结果补 `工具调用未执行: 会话在结果返回前中断`、无出处 tool 消息丢弃）。删掉这一步，DeepSeek 一类严格端点会以 400 让整个会话作废。该函数 MUST 只作用于请求副本，NEVER 改写内核 `messages` 或 `message_appended` 流。
 - **工具索引上界**：`ToolCallDelta.index` 属于不可信输入，单轮工具调用数上限 `MAX_TOOL_CALLS_PER_TURN = 64`；越界 MUST 转成 `Error::Llm(LlmError::Protocol)`，NEVER 静默丢弃或按 index 扩容。
 - **图片归属**：`.image()` 必须落在 user 消息上——末尾是 user 就并入，否则另起一条 user；NEVER 追加到 assistant / tool 消息。
 - `on_event` 同步执行，NEVER 阻塞或做长同步 IO；重复调用只保留最后一个。
-- **会话持久化**：内核只定 `Session` 协议（`id` / `workdir` / `sponsor` / `responder` / `append` / `get`）与内存实现，落盘由宿主实现 `Session`。落盘 MUST 走 `Session::append`；`Event::MessageAppended` 只是通知，**NEVER 当作提交信号，NEVER 用 `on_event` 做持久化**（逐条广播落盘等于逐条提交，失败的一轮会留下脏数据）。轮次成功才 `commit()`，失败轮与问人轮都不提交。成功路径 `Outcome::messages()` 与失败路径 `Failure::messages()` 与 `Event::Complete` 是同一份快照；示例、指南、技能 NEVER 示范「只在成功分支落盘、失败即丢历史」的会话实现。
-- **上下文重建**：`run_with(&mut session)` 的起点历史 MUST 是 `Session::get()` 的前缀，否则 `Error::State`（`agent::tests::…rebuilds_exact_context` 类测试守护）。历史首条为 `system` 时宿主 MUST NOT 再调 `.system(...)`；落盘 MUST 清空 `reasoning`，或宿主全局设 `.echo_reasoning(false)`。
-- `message_appended` 只覆盖本次运行新产生的消息（assistant / tool / 图片 user）；起始上下文（`system?` + 历史 + 首问）不广播，问人路径不为其补发，`role=tool` 消息由宿主补答复时追加。`commit()` MUST 跳过 `Role::System`：system 每轮由宿主重建，不入会话。
-- **提交游标**：`committed` 初值 = `cfg.system.is_some() as usize + session.get()?.len()`；只有「这一轮确定成功」才 `commit()` 推进。行为判据见 `tests/session_persistence.rs` 与 `examples/session.rs`。
+- **会话驱动**：`Session` 是会话边界与驱动者，`Agent` 是无状态执行器；依赖单向 `Session → Agent`，判据是 `grep -c Session src/agent.rs` 为 0。落盘 MUST 走 `Session::append`，且只在 `Session::run` 的提交状态机（`CommitTracker`）判定提交时调用；`Event::MessageAppended` 是提交的**输入**，NEVER 逐条 append（逐条落盘等于逐条提交，失败的一轮会留下脏数据），NEVER 让宿主自己写第二套提交逻辑。边界固定：`LoopEnd` / `Stop(Finished)` 提交，`Stop(Delegated)` 提交并给同批未执行的 `tool_call` 补占位，`Stop(NeedsInput)` / `Stop(Error)` / `Stop(HookAbort)` / `Stop(MaxIterations)` 丢弃，`Stop(ToolLoop)` 不是 flush 点（它在工具执行前发出）。
+- **起点两形态**：续聊 = `load()` 经视图裁剪 + `ask`，起点只有一个来源；接续未提交轮 = `Agent::resume(msgs)`，其已提交部分 MUST 与会话前缀一致，否则 `Error::State`——校验在驱动侧做，`exec_loop` 不带前缀校验。历史首条为 `system` 时宿主 MUST NOT 再调 `.system(...)`；落盘 MUST 清空 `reasoning`，或宿主全局设 `.echo_reasoning(false)`。
+- **用量与轮次不进消息线**：`Usage` NEVER 写进消息行或上行请求（OpenAI 协议里它是响应顶层对象，写进去还会被下一次请求计入 `prompt_tokens`）。`UsageLedger`（`last_prompt_tokens` / `spent`）与只读 `Turn` 挂在会话上；`spent` 含丢弃轮，故 `Σ turn.usage ≤ spent`。上下文压缩只前移 `window().base` 游标，NEVER 删改历史行、NEVER 由库生成摘要内容。
+- **钩子装配者归驱动者**：带会话时钩子由 `Session` 装配（`hooks()` + `.hook(h)`），宿主 MUST NOT 再往 `Agent` 上叠第二层；`HookResult::Append` 的消息同样 `MessageAppended` 并计入提交。只直连 `Agent` 时钩子由调用方装配。
+- `message_appended` 只覆盖本次运行新产生的消息（assistant / tool / 图片 user）；起始上下文（`system?` + 历史 + 首问）不广播，问人路径不为其补发，`role=tool` 消息由宿主补答复时追加。会话 MUST 跳过 `Role::System`：system 每轮由驱动方重建，不入会话。成功路径 `Outcome::messages()`、失败路径 `Failure::messages()` 与 `Event::Complete` 是同一份快照；示例、指南、技能 NEVER 示范「只在成功分支落盘、失败即丢历史」的会话实现。行为判据见 `tests/session_persistence.rs` 与 `examples/session.rs`。
 
 ## 4. 工具
 

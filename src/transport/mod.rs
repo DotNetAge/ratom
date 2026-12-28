@@ -28,16 +28,20 @@ pub trait Transport: Send + Sync {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "openai")]
 mod native;
 #[cfg(target_arch = "wasm32")]
+#[cfg(feature = "openai")]
 mod wasm;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "openai")]
 pub(crate) fn default_transport() -> Box<dyn Transport> {
     Box::new(native::NativeTransport)
 }
 
 #[cfg(target_arch = "wasm32")]
+#[cfg(feature = "openai")]
 pub(crate) fn default_transport() -> Box<dyn Transport> {
     Box::new(wasm::WasmTransport)
 }

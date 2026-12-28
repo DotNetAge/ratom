@@ -48,7 +48,6 @@ pub mod session;
 pub mod skill;
 pub mod tool;
 pub mod tools;
-#[cfg(feature = "openai")]
 pub mod transport;
 
 pub use async_trait::async_trait;

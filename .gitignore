@@ -16,3 +16,9 @@ perf.data.*
 .vscode/
 *.swp
 *.swo
+
+# ── 内部设计文档：仅本地保留，不入库、不公开 ──
+/docs/DESIGN*.md
+
+# ── 本地视觉预览产物（logo / 版本图） ──
+/visual/

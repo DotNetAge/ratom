@@ -11,7 +11,7 @@
 [![rust: 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://github.com/DotNetAge/ratom)
 [![target: wasm32](https://img.shields.io/badge/wasm32--unknown--unknown-supported-green.svg)](#wasm)
 
-[使用指南](docs/USAGE.md) · [工具开发](docs/TOOL_GUIDE.md) · [钩子开发](docs/HOOK_GUIDE.md) · [命令行](CLI.md) · [设计文档](docs/DESIGN.md) · [English](README.md)
+[使用指南](docs/USAGE.md) · [工具开发](docs/TOOL_GUIDE.md) · [钩子开发](docs/HOOK_GUIDE.md) · [命令行](CLI.md) · [English](README.md)
 
 ```console
 $ brew install DotNetAge/ratom/ratom
