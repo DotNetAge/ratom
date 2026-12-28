@@ -90,7 +90,7 @@ Model-facing text ships in two packs. It is English unless you call `Agent::use_
 `run()` on its own keeps the conversation in memory for the length of one run. Hand the agent to a `Session` and the session drives the run: it supplies the starting point, commits only the turns that succeeded, and picks up where it left off next time.
 
 ```rust
-use ratom::{Agent, FileSessionStore, Identity};
+use ratom::{Agent, FileSessionStore, Identity, Session};
 
 let store = FileSessionStore::default();
 let mut session = match store.latest()? {

@@ -90,7 +90,7 @@ async fn main() -> Result<(), ratom::Error> {
 只调 `run()`，对话只在本次运行内存里。把 Agent 交给 `Session`，就由会话驱动这次运行：起点取自会话，只提交成功的轮次，下次接着上一轮聊。
 
 ```rust
-use ratom::{Agent, FileSessionStore, Identity};
+use ratom::{Agent, FileSessionStore, Identity, Session};
 
 let store = FileSessionStore::default();
 let mut session = match store.latest()? {
