@@ -98,7 +98,7 @@
   <text x="840" y="422" font-size="12" font-weight="600" fill="#7c3aed">Inject an instance</text>
   <line x1="840" y1="428" x2="1196" y2="428" stroke="#eef2f6"/>
   <g>
-    <circle cx="843" cy="456" r="3" fill="#8b5cf6"/><text x="856" y="461" class="row">Session storage</text><text x="1196" y="461" text-anchor="end" class="code mono" fill="#7c3aed">Session · run_with(&amp;mut s)</text>
+    <circle cx="843" cy="456" r="3" fill="#8b5cf6"/><text x="856" y="461" class="row">Session storage</text><text x="1196" y="461" text-anchor="end" class="code mono" fill="#7c3aed">Session · run(agent)</text>
     <line x1="840" y1="472" x2="1196" y2="472" stroke="#f4f6f9"/>
     <circle cx="843" cy="500" r="3" fill="#8b5cf6"/><text x="856" y="505" class="row">Per-turn hook</text><text x="1196" y="505" text-anchor="end" class="code mono" fill="#7c3aed">LoopHook · BeforeLLM/AfterLLM</text>
     <line x1="840" y1="516" x2="1196" y2="516" stroke="#f4f6f9"/>
