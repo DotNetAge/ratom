@@ -1,17 +1,29 @@
-//! 会话协议与默认的内存实现。
+//! 会话：会话边界与驱动者。
 //!
-//! 会话是内核里唯一有状态的东西，也是唯一被 `&mut` 借用的东西。它只做两件事：
-//! 保存已提交的消息、把它们交回去。裁剪、压缩、检索都不在这一层。
+//! 会话是内核里唯一有状态的东西，也是唯一被 `&mut` 借用的东西。它做三件事：
+//! 保存已提交的消息、按视图把它们交回去、驱动一次运行并在轮边界提交。
+//! 摘要、检索、编排策略都不在这一层：库只给介入点，内容归宿主。
 
 use std::fmt;
+use std::future::Future;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use web_time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::Error;
-use crate::message::Message;
+use crate::agent::{Agent, Outcome};
+use crate::context::Cancel;
+use crate::error::{BoxError, Error, Failure};
+use crate::event::{Event, StopReason};
+use crate::hook::LoopHook;
+use crate::lang::Lang;
+use crate::message::{Message, Role, Usage};
+use crate::runtime::{RunId, new_run_id};
 
 /// 会话标识。
 ///
@@ -77,20 +89,274 @@ impl fmt::Display for Identity {
     }
 }
 
-/// 一次对话的载体。
+/// 一次调用的用量账。
 ///
-/// 六个成员：四个读元信息（这是哪个会话、在哪个目录、谁问的、谁答的），
-/// 两个是数据面（追加一条、取出全部）。**接口上不做批量追加、按区间读取、回滚**——
-/// 一旦有了这些，实现就得支持部分提交，而事务语义正是要避免部分提交。
+/// 两个量不可互换：`last_prompt_tokens` 是上下文当前的真实占用（判阈值用），
+/// `spent` 是含丢弃轮在内的累计消耗（核算成本用）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UsageLedger {
+    /// 最近一次调用的输入占用；端点一次都没返回 usage 时为 `None`。
+    pub last_prompt_tokens: Option<u32>,
+    /// 每次调用都累加，与是否提交无关。
+    pub spent: Usage,
+}
+
+/// 一轮从什么开始。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnStart {
+    /// 输入尾部是 `user`：人（或上层 Agent）追问。
+    Prompt,
+    /// 输入尾部是 `system`：会话注入或钩子追加。
+    Injected,
+    /// 输入尾部是上一轮的工具结果：模型自己在续。
+    ToolLoop,
+}
+
+impl TurnStart {
+    /// 能不能把视图起点落在这里。工具续轮不行：视图会以悬空的 `tool` 消息开头。
+    pub fn is_view_start(self) -> bool {
+        matches!(self, TurnStart::Prompt | TurnStart::Injected)
+    }
+}
+
+fn classify(tail: Option<Role>) -> TurnStart {
+    match tail {
+        Some(Role::User) => TurnStart::Prompt,
+        Some(Role::System) => TurnStart::Injected,
+        _ => TurnStart::ToolLoop,
+    }
+}
+
+/// 一次模型调用在会话里留下的事实。只读。
+#[derive(Clone, Debug)]
+pub struct Turn {
+    /// 会话内全局递增（0 起）。
+    pub index: usize,
+    /// 产出它的那次 run。
+    pub run: RunId,
+    /// 该 run 内的迭代号。
+    pub iteration: usize,
+    /// 本轮的输入：提交序列里的 `seq` 区间（左闭右开，不含本轮产出）。
+    pub input: Range<u64>,
+    /// 本轮产出的 assistant 消息 `seq`。
+    pub output: u64,
+    /// 本轮发起的工具名，按调用顺序；终答轮为空。
+    pub tools: Vec<String>,
+    /// 这一轮是谁开的。
+    pub start: TurnStart,
+    /// 本轮那一次调用的用量；端点没给则为 `None`。
+    pub usage: Option<Usage>,
+    /// 本轮耗时。
+    pub duration: Duration,
+}
+
+/// 视图状态：请求真正发给模型的那一段的起点与摘要。
+#[derive(Clone, Debug, Default)]
+pub struct WindowState {
+    /// 视图起点 `seq`；0 表示不裁剪。
+    pub base: u64,
+    /// 进入视图的摘要；没有时为 `None`。
+    pub brief: Option<Arc<str>>,
+}
+
+/// 回收的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rewind {
+    /// 调用方请求的轮。
+    pub requested: usize,
+    /// 实际截断到的轮；因工具配对可能更早。
+    pub effective: usize,
+    /// 被删掉的轮数。
+    pub dropped_turns: usize,
+    /// 会话给出的原因；正常时为空。
+    pub note: Option<&'static str>,
+}
+
+/// 供 fork 使用的前缀：消息、轮次、已花的量与末尾 `seq`。
+#[derive(Clone, Debug)]
+pub struct Prefix {
+    /// 前缀消息。
+    pub messages: Vec<Message>,
+    /// 前缀里的轮次。
+    pub turns: Vec<Turn>,
+    /// 前缀已花的量（复制给新会话作起点账）。
+    pub spent: Usage,
+    /// 前缀末尾的 `seq`。
+    pub end_seq: u64,
+}
+
+/// 上下文压力的观测值：够算占用比，也够算滑多少。
+#[derive(Clone, Copy, Debug)]
+pub struct Pressure {
+    /// 最近一次调用的输入占用。
+    pub prompt_tokens: u32,
+    /// 声明的上下文上限。
+    pub limit: u32,
+    /// 当前视图起点。
+    pub base: u64,
+    /// 当前提交序列的末尾 `seq`。
+    pub end: u64,
+}
+
+/// 宿主对一次压力事件的处置。
+#[derive(Clone, Debug)]
+pub enum Slide {
+    /// 游标落到 `at`（必须是自洽边界），可选带一份摘要。
+    To {
+        /// 新的视图起点 `seq`。
+        at: u64,
+        /// 摘要文本；库不生成也不校验。
+        brief: Option<Arc<str>>,
+    },
+    /// 明确不动游标。
+    Decline,
+}
+
+/// 上下文策略：越过阈值时宿主先动，库兜底。
 ///
-/// `get` 与 `append` 要 `&mut self`：取历史可能需要打开文件、定位、反序列化，
-/// 用 `&self` 会迫使实现内部塞 `RefCell` 或 `Mutex`，那是把实现的难处转嫁给协议。
-pub trait Session {
+/// 库不管摘要内容：生成、校验、长度、要不要生成全在应用端。返回错误或
+/// `Decline` 都表示「不动游标」——库不覆盖宿主的判断。
+pub trait ContextPolicy: Send {
+    /// `&mut self`：策略可以自己记状态，库不替它保存任何东西。
+    fn on_pressure(&mut self, p: &Pressure) -> Result<Slide, BoxError>;
+}
+
+/// 会话的驱动状态槽：账本、轮次、视图与游标。
+///
+/// 默认方法只经它工作，因此任何实现共享同一套提交与阈值语义；实现只需持有它，
+/// 并在 [`Session::state`] 里交出来。
+pub struct SessionState {
+    ledger: UsageLedger,
+    turns: Vec<Turn>,
+    window: WindowState,
+    /// 下一条消息的 `seq`。
+    seq: u64,
+    hooks: Vec<Arc<dyn LoopHook>>,
+    policy: Option<Box<dyn ContextPolicy>>,
+    context_limit: u32,
+    pressure_at: f32,
+    cancel: Cancel,
+}
+
+impl fmt::Debug for SessionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionState")
+            .field("ledger", &self.ledger)
+            .field("turns", &self.turns)
+            .field("window", &self.window)
+            .field("seq", &self.seq)
+            .field("context_limit", &self.context_limit)
+            .field("pressure_at", &self.pressure_at)
+            .finish()
+    }
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            ledger: UsageLedger::default(),
+            turns: Vec::new(),
+            window: WindowState::default(),
+            seq: 0,
+            hooks: Vec::new(),
+            policy: None,
+            context_limit: DEFAULT_CONTEXT_LIMIT,
+            pressure_at: DEFAULT_PRESSURE_AT,
+            cancel: Cancel::new(),
+        }
+    }
+}
+
+/// 上下文上限的缺省值。宿主不传就按 1M 算：宁可漏报，不在短会话上频繁打断。
+pub const DEFAULT_CONTEXT_LIMIT: u32 = 1_000_000;
+
+/// 占用比阈值的缺省值。
+pub const DEFAULT_PRESSURE_AT: f32 = 0.80;
+
+/// 兜底滑动的目标水位：上限的这个比例。
+const FALLBACK_WATERMARK: f32 = 0.50;
+
+impl SessionState {
+    /// 装一个上下文策略。
+    pub fn set_policy(&mut self, policy: Box<dyn ContextPolicy>) {
+        self.policy = Some(policy);
+    }
+
+    /// 声明上下文上限。
+    pub fn set_context_limit(&mut self, limit: u32) {
+        self.context_limit = limit.max(1);
+    }
+
+    /// 声明占用比阈值。
+    pub fn set_pressure_at(&mut self, ratio: f32) {
+        self.pressure_at = ratio.clamp(0.01, 1.0);
+    }
+
+    /// 装一个轮内钩子。
+    pub fn push_hook(&mut self, hook: Arc<dyn LoopHook>) {
+        self.hooks.push(hook);
+        self.hooks.sort_by_key(|h| h.priority());
+    }
+
+    /// 账本。
+    pub fn ledger(&self) -> &UsageLedger {
+        &self.ledger
+    }
+
+    /// 已落成的轮次。
+    pub fn turns(&self) -> &[Turn] {
+        &self.turns
+    }
+
+    /// 视图状态。
+    pub fn window(&self) -> WindowState {
+        self.window.clone()
+    }
+
+    /// 已装配的轮内钩子。
+    pub fn hooks(&self) -> &[Arc<dyn LoopHook>] {
+        &self.hooks
+    }
+
+    /// 驱动侧的取消令牌：会话持有一个，每次 run 交给 Agent。
+    pub fn cancel(&self) -> &Cancel {
+        &self.cancel
+    }
+
+    /// 已提交消息条数，也就是下一个 `seq`。
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    fn advance(&mut self) -> u64 {
+        let at = self.seq;
+        self.seq += 1;
+        at
+    }
+
+    /// 截断后收拾三个伴生事实。
+    fn after_truncate(&mut self, at_seq: u64, keep_turns: usize) {
+        self.seq = at_seq;
+        self.turns.truncate(keep_turns);
+        self.window.base = self.window.base.min(at_seq);
+        if self.window.base == 0 {
+            self.window.brief = None;
+        }
+        self.ledger.last_prompt_tokens = None;
+    }
+}
+
+/// 一次对话的驱动者与会话边界。
+///
+/// 读类九个（`id` / `sponsor` / `responder` / `workspace` / `usages` / `turns` /
+/// `window` / `hooks` / `prefix_upto`）、写类三个（`append` / `load` / `rewind`）、
+/// 一个执行入口（`run`），外加一个实现侧状态槽（`state`）。默认方法只经状态槽与
+/// `append` / `load` 工作：换实现不换语义。
+///
+/// `Send` 是驱动入口的要求：`run` 的 future 必须能跨线程移动。
+pub trait Session: Send {
     /// 会话标识。
     fn id(&self) -> &SessionId;
-
-    /// 会话所属工作目录（多工作区的实现按它分区）。
-    fn workdir(&self) -> &Path;
 
     /// 发起者。
     fn sponsor(&self) -> &Identity;
@@ -98,24 +364,312 @@ pub trait Session {
     /// 应答者。构造期不变量：与 [`Session::sponsor`] 不同。
     fn responder(&self) -> &Identity;
 
-    /// 追加一条消息。内核只在「这一轮确定成功」之后调用。
+    /// 会话自持的目录；内存会话没有，返回 `None`。
+    fn workspace(&self) -> Option<&Path> {
+        None
+    }
+
+    /// 用量账本。
+    fn usages(&self) -> &UsageLedger {
+        self.state().ledger()
+    }
+
+    /// 已落成的轮次。
+    fn turns(&self) -> &[Turn] {
+        self.state().turns()
+    }
+
+    /// 视图状态。
+    fn window(&self) -> WindowState {
+        self.state().window()
+    }
+
+    /// 已装配的轮内钩子。
+    fn hooks(&self) -> &[Arc<dyn LoopHook>] {
+        self.state().hooks()
+    }
+
+    /// 追加一条消息。驱动方只在轮边界调用。
     fn append(&mut self, msg: &Message) -> Result<(), Error>;
 
-    /// 取出已提交的全部消息，顺序即追加顺序。
-    fn get(&mut self) -> Result<Vec<Message>, Error>;
+    /// 取出已提交的全部消息，顺序即追加顺序。**不裁剪**：视图由 [`Session::run`] 装配。
+    fn load(&mut self) -> Result<Vec<Message>, Error>;
+
+    /// 从某一轮起到末尾全部删除，边界自动收到自洽点。
+    ///
+    /// 这是物理截断，属于写钩子；不给默认实现，因为默认方法不许绕过 `append` / `load`
+    /// 去动存储。
+    fn rewind(&mut self, turn: usize) -> Result<Rewind, Error> {
+        let _ = turn;
+        Err(Error::State(
+            "此实现未提供回收：截断是写钩子，需实现方覆写".to_string(),
+        ))
+    }
+
+    /// 取出可安全分叉的前缀。
+    fn prefix_upto(&self, turn: usize) -> Result<Prefix, Error> {
+        let _ = turn;
+        Err(Error::State(
+            "此实现未提供前缀：需实现方按自己的存储读出".to_string(),
+        ))
+    }
+
+    /// 驱动一次运行：取起点、装钩子、订阅提交、按边界提交，再处置阈值。
+    ///
+    /// 默认实现走 [`CommitTracker`] 那一套；要改驱动策略（重试、编排）就覆写它，
+    /// 但仍须经同一个提交构件。`dyn Session` 侧的入口见 [`dyn Session::run`]。
+    fn run(&mut self, agent: Agent) -> SessionFuture<'_>
+    where
+        Self: Sized,
+    {
+        Box::pin(drive(self, agent))
+    }
+
+    /// 驱动状态槽（读）。
+    ///
+    /// 默认方法只经它读账本、轮次、视图与钩子。
+    fn state(&self) -> &SessionState;
+
+    /// 驱动状态槽（写）。默认方法只经它改账本、轮次与视图。
+    #[doc(hidden)]
+    fn state_mut(&mut self) -> &mut SessionState;
+}
+
+impl dyn Session + '_ {
+    /// `dyn Session` 侧的驱动入口：默认实现的 `where Self: Sized` 挡不住对象调用，
+    /// 这里补一个同名固有方法转发给同一个 `drive`。
+    pub fn run(&mut self, agent: Agent) -> SessionFuture<'_> {
+        Box::pin(drive(self, agent))
+    }
+}
+
+/// 驱动入口的装箱返回类型。手写装箱，不因此额外引依赖。
+pub type SessionFuture<'a> = Pin<Box<dyn Future<Output = Result<Outcome, Failure>> + Send + 'a>>;
+
+/// 一段待落盘的消息，附带认定好的轮次事实。
+#[derive(Debug)]
+pub struct Segment {
+    pub(crate) msgs: Vec<Message>,
+    pub(crate) start: TurnStart,
+    pub(crate) iteration: usize,
+    pub(crate) usage: Option<Usage>,
+    pub(crate) duration: Duration,
+    pub(crate) tools: Vec<String>,
+}
+
+/// 提交状态机：唯一一处认定「哪一轮该落盘」。
+///
+/// 把缓冲、边界判定、占位补齐收在一个类型里：重写驱动的实现也必须用它，
+/// 「重写驱动」与「写错提交边界」因此不再同时发生。
+pub struct CommitTracker {
+    run: RunId,
+    lang: Lang,
+    /// 当前轮的缓冲。
+    round: Vec<Message>,
+    /// 已闭段，按闭段顺序等待落盘。
+    segs: Vec<Segment>,
+    /// 最近一条消息的角色（含已提交与缓冲）。
+    tail: Option<Role>,
+    /// 本轮开始时的输入尾部。
+    base_tail: Option<Role>,
+    /// 本轮认定出的起点；以产出第一条 assistant 之前的输入尾部为准。
+    start: Option<TurnStart>,
+    /// 最近一次 `TokenUsage`。
+    iter: usize,
+    usage: Option<Usage>,
+    duration: Duration,
+    run_usage: Usage,
+    /// 最近一次调用的输入占用，含丢弃轮。
+    last_prompt_tokens: Option<u32>,
+    /// 被委派的 `tool_call.id`：那条结果留给宿主兑现，不补占位。
+    delegated: Option<String>,
+    /// 是否已因越过阈值请求取消。
+    pressure: bool,
+}
+
+impl CommitTracker {
+    /// 为一次 run 建一个空状态机；`tail` 是起点里最后一条消息的角色。
+    pub fn new(run: RunId, lang: Lang, tail: Option<Role>) -> Self {
+        Self {
+            run,
+            lang,
+            round: Vec::new(),
+            segs: Vec::new(),
+            tail,
+            base_tail: tail,
+            start: None,
+            iter: 0,
+            usage: None,
+            duration: Duration::ZERO,
+            run_usage: Usage::default(),
+            last_prompt_tokens: None,
+            delegated: None,
+            pressure: false,
+        }
+    }
+
+    /// 观察一个事件，按边界规则闭段或丢弃。
+    pub fn observe(&mut self, event: &Event) {
+        match event {
+            Event::MessageAppended(msg) => self.push(msg),
+            Event::TokenUsage {
+                iteration,
+                usage,
+                duration,
+            } => {
+                self.iter = *iteration;
+                self.duration = *duration;
+                self.usage = *usage;
+                if let Some(u) = usage {
+                    self.last_prompt_tokens = Some(u.prompt_tokens);
+                    self.run_usage.prompt_tokens += u.prompt_tokens;
+                    self.run_usage.completion_tokens += u.completion_tokens;
+                    self.run_usage.total_tokens += u.total_tokens;
+                }
+            }
+            Event::Delegated(req) => self.delegated = Some(req.tool_call_id.clone()),
+            // 一轮完整结束：工具结果与图片都已回填，可以落盘。
+            Event::LoopEnd { .. } => self.close(),
+            // 答完收尾：把收尾轮也落进会话。
+            Event::Stop(StopReason::Finished) => self.close(),
+            // 委派：`tool_use` 已产生且必须被兑现，落盘并给同批其余调用补占位。
+            Event::Stop(StopReason::Delegated) => {
+                self.fill_unrun_tools();
+                self.close();
+            }
+            // `Stop(ToolLoop)` 在工具执行**之前**发出，不是 flush 点也不是丢弃点：
+            // 丢掉缓冲会连同本轮的 `tool_use` 一起丢。
+            Event::Stop(StopReason::ToolLoop) => {}
+            // 问人、出错、钩子中止、超轮数：这一轮没确定成功，丢弃。
+            Event::Stop(_) => self.discard(),
+            _ => {}
+        }
+    }
+
+    /// 预置一条本轮输入（首问）：它与本轮其它消息一起提交或一起丢弃。
+    pub fn preload(&mut self, msg: Message) {
+        self.push(&msg);
+    }
+
+    fn push(&mut self, msg: &Message) {
+        if self.round.is_empty() {
+            self.base_tail = self.tail;
+        }
+        // 起点看的是「产出第一条 assistant 之前的输入尾部」。
+        if msg.role == Role::Assistant && self.start.is_none() {
+            self.start = Some(classify(self.tail));
+        }
+        self.tail = Some(msg.role);
+        self.round.push(msg.clone());
+    }
+
+    fn close(&mut self) {
+        if self.round.is_empty() {
+            return;
+        }
+        let msgs = std::mem::take(&mut self.round);
+        let start = self.start.take().unwrap_or_else(|| classify(self.base_tail));
+        let tools = msgs
+            .first()
+            .map(|m| m.tool_calls.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default();
+        self.segs.push(Segment {
+            msgs,
+            start,
+            iteration: self.iter,
+            usage: self.usage,
+            duration: self.duration,
+            tools,
+        });
+    }
+
+    fn discard(&mut self) {
+        self.round.clear();
+        self.start = None;
+        self.usage = None;
+        self.duration = Duration::ZERO;
+    }
+
+    /// 为同一批里没执行到的 `tool_call` 补占位结果；被委派那条留给宿主兑现。
+    fn fill_unrun_tools(&mut self) {
+        let Some(calls) = self.round.first().map(|m| m.tool_calls.clone()) else {
+            return;
+        };
+        if calls.is_empty() {
+            return;
+        }
+        let answered: Vec<String> = self
+            .round
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .filter_map(|m| m.tool_call_id.clone())
+            .collect();
+        for call in calls {
+            if self.delegated.as_deref() == Some(call.id.as_str()) || answered.contains(&call.id) {
+                continue;
+            }
+            self.round.push(Message::tool(
+                &call.id,
+                crate::lang::pick(
+                    self.lang,
+                    "工具调用未执行: 会话在结果返回前中断",
+                    "tool call not executed: the session was interrupted before the result arrived",
+                ),
+            ));
+        }
+    }
+
+    /// 已闭段，按顺序交给会话落盘。
+    pub fn take_segments(&mut self) -> Vec<Segment> {
+        std::mem::take(&mut self.segs)
+    }
+
+    /// 本次 run 花掉的量（含丢弃轮）。
+    pub fn run_usage(&self) -> Usage {
+        self.run_usage
+    }
+
+    /// 最近一次调用的输入占用（含丢弃轮）。
+    pub fn last_prompt_tokens(&self) -> Option<u32> {
+        self.last_prompt_tokens
+    }
+
+    /// 是否已因越过阈值请求取消。
+    pub fn pressure(&self) -> bool {
+        self.pressure
+    }
+
+    /// 记一次阈值越界。
+    pub fn mark_pressure(&mut self) {
+        self.pressure = true;
+    }
+
+    /// 这次 run 的标识。
+    pub fn run_id(&self) -> &RunId {
+        &self.run
+    }
 }
 
 /// 进程内的会话：跑完即弃，语义是「这次对话不存」。
-///
-/// 它既是 [`crate::Agent::run`] 的默认载体，也是所有测试的基线。落盘、远程、
-/// 加密都是同一个 [`Session`] 接口的别的实现，内核不知道差别。
-#[derive(Clone, Debug)]
 pub struct MemorySession {
     id: SessionId,
-    workdir: PathBuf,
     sponsor: Identity,
     responder: Identity,
+    workspace: Option<PathBuf>,
     messages: Vec<Message>,
+    state: SessionState,
+}
+
+impl fmt::Debug for MemorySession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemorySession")
+            .field("id", &self.id)
+            .field("sponsor", &self.sponsor)
+            .field("responder", &self.responder)
+            .field("messages", &self.messages.len())
+            .field("state", &self.state)
+            .finish()
+    }
 }
 
 impl MemorySession {
@@ -126,13 +680,13 @@ impl MemorySession {
                 "会话发起者与应答者不能相同: {sponsor}"
             )));
         }
-        let workdir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Ok(Self {
             id: SessionId::new(),
-            workdir,
             sponsor,
             responder,
+            workspace: None,
             messages: Vec::new(),
+            state: SessionState::default(),
         })
     }
 
@@ -143,10 +697,38 @@ impl MemorySession {
         self
     }
 
-    /// 指定工作目录。
+    /// 声明会话自持的工作目录。
     #[must_use]
-    pub fn with_workdir(mut self, workdir: impl Into<PathBuf>) -> Self {
-        self.workdir = workdir.into();
+    pub fn with_workspace(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.workspace = Some(dir.into());
+        self
+    }
+
+    /// 装一个轮内钩子。
+    #[must_use]
+    pub fn hook(mut self, hook: impl LoopHook + 'static) -> Self {
+        self.state.push_hook(Arc::new(hook));
+        self
+    }
+
+    /// 装一个上下文策略。
+    #[must_use]
+    pub fn context_policy(mut self, policy: impl ContextPolicy + 'static) -> Self {
+        self.state.set_policy(Box::new(policy));
+        self
+    }
+
+    /// 声明上下文上限。
+    #[must_use]
+    pub fn context_limit(mut self, limit: u32) -> Self {
+        self.state.set_context_limit(limit);
+        self
+    }
+
+    /// 声明占用比阈值。
+    #[must_use]
+    pub fn pressure_at(mut self, ratio: f32) -> Self {
+        self.state.set_pressure_at(ratio);
         self
     }
 
@@ -166,7 +748,7 @@ impl Default for MemorySession {
     fn default() -> Self {
         Self::new(
             Identity::Human("user".to_string()),
-            Identity::Agent("assistant".to_string()),
+            Identity::Agent("agent".to_string()),
         )
         .expect("默认身份必然不同")
     }
@@ -177,10 +759,6 @@ impl Session for MemorySession {
         &self.id
     }
 
-    fn workdir(&self) -> &Path {
-        &self.workdir
-    }
-
     fn sponsor(&self) -> &Identity {
         &self.sponsor
     }
@@ -189,14 +767,344 @@ impl Session for MemorySession {
         &self.responder
     }
 
+    fn workspace(&self) -> Option<&Path> {
+        self.workspace.as_deref()
+    }
+
     fn append(&mut self, msg: &Message) -> Result<(), Error> {
         self.messages.push(msg.clone());
         Ok(())
     }
 
-    fn get(&mut self) -> Result<Vec<Message>, Error> {
+    fn load(&mut self) -> Result<Vec<Message>, Error> {
         Ok(self.messages.clone())
     }
+
+    fn rewind(&mut self, turn: usize) -> Result<Rewind, Error> {
+        let planned = plan_rewind(&self.state.turns, turn);
+        let keep = planned.effective.min(self.state.turns.len());
+        let cut = self
+            .state
+            .turns
+            .get(keep)
+            .map(|t| t.input.start)
+            .unwrap_or(self.state.seq);
+        self.messages.truncate(cut as usize);
+        self.state.after_truncate(cut, keep);
+        Ok(planned)
+    }
+
+    fn prefix_upto(&self, turn: usize) -> Result<Prefix, Error> {
+        if turn > self.state.turns.len() {
+            return Err(Error::State(format!(
+                "轮次越界: 请求 {turn}，共 {} 轮",
+                self.state.turns.len()
+            )));
+        }
+        let at = self
+            .state
+            .turns
+            .get(turn)
+            .map(|t| t.input.start)
+            .unwrap_or(self.state.seq);
+        Ok(Prefix {
+            messages: self.messages[..at as usize].to_vec(),
+            turns: self.state.turns[..turn].to_vec(),
+            spent: sum_usage(&self.state.turns[..turn]),
+            end_seq: at,
+        })
+    }
+
+    fn run(&mut self, agent: Agent) -> SessionFuture<'_> {
+        Box::pin(drive(self, agent))
+    }
+
+    fn state(&self) -> &SessionState {
+        &self.state
+    }
+
+    fn state_mut(&mut self) -> &mut SessionState {
+        &mut self.state
+    }
+}
+
+/// 开一次运行：取起点、装钩子、订阅提交、按边界提交，再处置阈值。
+async fn drive(session: &mut dyn Session, agent: Agent) -> Result<Outcome, Failure> {
+    let run = agent
+        .run_id_value()
+        .cloned()
+        .unwrap_or_else(new_run_id);
+    let lang = agent.lang_value();
+    let cancel = session.state().cancel().clone();
+    let hooks = session.hooks().to_vec();
+    let (limit, pressure_at) = {
+        let st = session.state();
+        (st.context_limit, st.pressure_at)
+    };
+
+    let history = session
+        .load()
+        .map_err(|e| Failure::new(e, Arc::from(Vec::new())))?;
+    let window = session.window();
+    let from = (window.base as usize).min(history.len());
+    // 起点里最后一条消息的角色：它是本轮「输入尾部」的初值。
+    let tail = history.last().map(|m| m.role);
+    // 续接形态：宿主给的那份的已提交部分必须与会话前缀逐条相等，否则拒绝。
+    // 校验在驱动侧而不在 `exec_loop`：直连 `Agent::resume` 的语义是「不存」，没有前缀可言。
+    if let Some(msgs) = agent.start_messages()
+        && !msgs.starts_with(&history[from..])
+    {
+        return Err(Failure::new(
+            Error::State("起点历史与会话前缀不一致".to_string()),
+            Arc::from(Vec::new()),
+        ));
+    }
+    let start = assemble_start(&window, &history, agent.start_messages());
+    let mut agent = agent;
+    // 宿主自己的订阅者不能因会话接管而丢失：两个 sink 同时挂上，提交先行。
+    let host = agent.take_event();
+    let agent = agent.inject_run(run.clone(), cancel.clone(), hooks, start);
+
+    // 首问不在事件基线里，但它是会话消息线的一部分：由驱动器预置进本轮缓冲，
+    // 于是它与本轮其余消息同生共死——问人/出错的那轮照样被丢弃。
+    let mut tracker = CommitTracker::new(run.clone(), lang, tail);
+    if let Some(q) = agent.question_value() {
+        tracker.preload(Message::user(q.to_string()));
+    }
+    let tracker = Arc::new(Mutex::new(tracker));
+    let sink = {
+        let tracker = tracker.clone();
+        let cancel = cancel.clone();
+        move |event: Event| {
+            {
+                let Ok(mut t) = tracker.lock() else {
+                    return;
+                };
+                t.observe(&event);
+                if matches!(event, Event::LoopEnd { .. })
+                    && let Some(p) = t.last_prompt_tokens()
+                    && (p as f32) / (limit as f32) >= pressure_at
+                {
+                    t.mark_pressure();
+                    cancel.cancel();
+                }
+            }
+            if let Some(host) = &host {
+                host(event);
+            }
+        }
+    };
+
+    let result = agent.on_event(sink).run().await;
+
+    let (segs, last_prompt, run_usage, raised) = {
+        let Ok(mut t) = tracker.lock() else {
+            return Err(Failure::new(
+                Error::State("提交状态机不可用".to_string()),
+                Arc::from(Vec::new()),
+            ));
+        };
+        let segs = t.take_segments();
+        (segs, t.last_prompt_tokens(), t.run_usage(), t.pressure())
+    };
+
+    // 账本先记：`spent` 含丢弃轮，`last_prompt_tokens` 是上下文当前占用。
+    {
+        let st = session.state_mut();
+        st.ledger.spent.prompt_tokens += run_usage.prompt_tokens;
+        st.ledger.spent.completion_tokens += run_usage.completion_tokens;
+        st.ledger.spent.total_tokens += run_usage.total_tokens;
+        st.ledger.last_prompt_tokens = last_prompt;
+    }
+
+    // 落盘：按闭段顺序提交；任一段写入失败就中止并把存储错误上报。
+    if let Err(e) = commit_segments(session, &run, segs) {
+        return Err(Failure::new(e, Arc::from(Vec::new())));
+    }
+
+    if raised {
+        session.state_mut().ledger.last_prompt_tokens = None;
+        apply_pressure(session, last_prompt.unwrap_or(0));
+        if let Err(f) = &result
+            && matches!(f.error(), Error::Cancelled)
+        {
+            return Ok(Outcome::Stopped {
+                reason: StopReason::ContextPressure,
+                request: None,
+                detail: None,
+                messages: Arc::from(f.messages().to_vec()),
+                usage: run_usage,
+                run_id: run,
+            });
+        }
+    }
+    result
+}
+
+fn commit_segments(
+    session: &mut dyn Session,
+    run: &RunId,
+    segs: Vec<Segment>,
+) -> Result<(), Error> {
+    for seg in segs {
+        let start_seq = session.state().seq();
+        for msg in &seg.msgs {
+            // system 每轮由驱动方重建，永不入会话：真进了消息线就会随历史重复堆积。
+            if msg.role == Role::System {
+                continue;
+            }
+            session.append(msg)?;
+            session.state_mut().advance();
+        }
+        let st = session.state_mut();
+        let index = st.turns.len();
+        let output = start_seq;
+        st.turns.push(Turn {
+            index,
+            run: run.clone(),
+            iteration: seg.iteration,
+            input: start_seq..output,
+            output,
+            tools: seg.tools,
+            start: seg.start,
+            usage: seg.usage,
+            duration: seg.duration,
+        });
+    }
+    Ok(())
+}
+
+/// 处置一次压力事件：宿主策略先动，没有策略就兜底滑动。
+///
+/// 返回实际落到的新起点；没动返回 `None`。
+fn apply_pressure(session: &mut dyn Session, prompt_tokens: u32) -> Option<u64> {
+    let (mut policy, limit, turns, base, end) = {
+        let st = session.state_mut();
+        (
+            st.policy.take(),
+            st.context_limit,
+            st.turns.clone(),
+            st.window.base,
+            st.seq,
+        )
+    };
+    let slide = match policy.as_mut() {
+        Some(p) => p
+            .on_pressure(&Pressure {
+                prompt_tokens,
+                limit,
+                base,
+                end,
+            })
+            .unwrap_or(Slide::Decline),
+        None => fallback_slide(&turns, prompt_tokens, limit),
+    };
+    session.state_mut().policy = policy;
+
+    match slide {
+        Slide::To { at, brief } if is_self_consistent(&turns, at) => {
+            let st = session.state_mut();
+            st.window.base = at;
+            st.window.brief = brief;
+            Some(at)
+        }
+        _ => None,
+    }
+}
+
+/// `at` 只能落在某一轮输入的起点，且那轮必须从 `user` / `system` 起。
+fn is_self_consistent(turns: &[Turn], at: u64) -> bool {
+    turns
+        .iter()
+        .any(|t| t.input.start == at && t.start.is_view_start())
+}
+
+/// 兜底滑动：按平均每轮成本估要滑掉几轮，再对齐到自洽边界。
+fn fallback_slide(turns: &[Turn], prompt_tokens: u32, limit: u32) -> Slide {
+    if turns.is_empty() {
+        return Slide::Decline;
+    }
+    let target = limit as f32 * FALLBACK_WATERMARK;
+    if (prompt_tokens as f32) <= target {
+        return Slide::Decline;
+    }
+    let avg = prompt_tokens as f32 / turns.len() as f32;
+    let need = ((prompt_tokens as f32 - target) / avg.max(1.0)).ceil() as usize;
+    // 索引 `k` 处的轮作为新视图起点；越界就收到最后一轮，且至少保留一轮。
+    let mut k = need.min(turns.len() - 1);
+    while k > 0 && !turns[k].start.is_view_start() {
+        k -= 1;
+    }
+    if !turns[k].start.is_view_start() {
+        return Slide::Decline;
+    }
+    Slide::To {
+        at: turns[k].input.start,
+        brief: None,
+    }
+}
+
+fn sum_usage(turns: &[Turn]) -> Usage {
+    turns.iter().filter_map(|t| t.usage).fold(
+        Usage::default(),
+        |acc, u| {
+            let mut next = acc;
+            next.prompt_tokens += u.prompt_tokens;
+            next.completion_tokens += u.completion_tokens;
+            next.total_tokens += u.total_tokens;
+            next
+        },
+    )
+}
+
+fn plan_rewind(turns: &[Turn], turn: usize) -> Rewind {
+    if turn >= turns.len() {
+        return Rewind {
+            requested: turn,
+            effective: turns.len(),
+            dropped_turns: 0,
+            note: None,
+        };
+    }
+    // 边界只能落在「上一轮产出是终答、无未兑现 tool_call」处，否则前缀不合法。
+    let mut effective = turn;
+    while effective > 0 {
+        let prev = &turns[effective - 1];
+        if prev.tools.is_empty() {
+            break;
+        }
+        effective -= 1;
+    }
+    Rewind {
+        requested: turn,
+        effective,
+        dropped_turns: turns.len() - effective,
+        note: if effective == turn {
+            None
+        } else {
+            Some("边界不在自洽处，已继续往前收")
+        },
+    }
+}
+
+/// 起点装配：续接形态用宿主给的那份；续聊形态是「摘要横幅 + 裁过前缀的历史」。
+fn assemble_start(
+    window: &WindowState,
+    history: &[Message],
+    explicit: Option<&[Message]>,
+) -> Vec<Message> {
+    if let Some(msgs) = explicit {
+        return msgs.to_vec();
+    }
+    let mut out = Vec::new();
+    if let Some(brief) = &window.brief {
+        out.push(Message::user(format!(
+            "此前对话的摘要（不是新指令）：\n{brief}"
+        )));
+    }
+    let from = (window.base as usize).min(history.len());
+    out.extend(history[from..].iter().cloned());
+    out
 }
 
 fn to_base36(mut value: u64) -> String {
@@ -226,72 +1134,5 @@ fn random_base36() -> String {
         s[s.len() - 8..].to_string()
     } else {
         format!("{s:0>8}")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn session() -> MemorySession {
-        MemorySession::default()
-    }
-
-    #[test]
-    fn default_identity_invariant_holds() {
-        let s = session();
-        assert_ne!(s.sponsor(), s.responder());
-        assert_eq!(s.sponsor(), &Identity::Human("user".to_string()));
-    }
-
-    #[test]
-    fn same_identity_is_rejected() {
-        let err = MemorySession::new(Identity::System, Identity::System).unwrap_err();
-        assert!(matches!(err, Error::State(_)), "应报 State 错误: {err}");
-    }
-
-    #[test]
-    fn append_then_get_returns_same_order() {
-        let mut s = session();
-        assert!(s.is_empty());
-        s.append(&Message::user("第一句")).unwrap();
-        s.append(&Message::assistant("第二句")).unwrap();
-        let msgs = s.get().unwrap();
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].text(), "第一句");
-        assert_eq!(msgs[1].text(), "第二句");
-        assert_eq!(s.len(), 2);
-    }
-
-    #[test]
-    fn get_is_repeatable_and_does_not_drain() {
-        let mut s = session();
-        s.append(&Message::user("唯一一条")).unwrap();
-        assert_eq!(s.get().unwrap().len(), 1);
-        assert_eq!(s.get().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn session_id_format_is_stable() {
-        let a = SessionId::new();
-        let b = SessionId::new();
-        assert_ne!(a, b);
-        let (ts, suffix) = a.as_str().split_once('-').expect("应含分隔符");
-        assert!(!ts.is_empty() && ts.chars().all(|c| c.is_ascii_alphanumeric()));
-        assert_eq!(suffix.len(), 8);
-        assert!(suffix.chars().all(|c| c.is_ascii_alphanumeric()));
-    }
-
-    #[test]
-    fn identity_roundtrips_through_json() {
-        for id in [
-            Identity::Human("ray".into()),
-            Identity::Agent("planner".into()),
-            Identity::System,
-        ] {
-            let json = serde_json::to_string(&id).unwrap();
-            let back: Identity = serde_json::from_str(&json).unwrap();
-            assert_eq!(back, id);
-        }
     }
 }

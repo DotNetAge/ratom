@@ -11,7 +11,7 @@
 //! 需要 `control`（`Registry`）；`ask_user` 那一项还需要 `tools`。
 #![cfg(feature = "control")]
 
-use ratom::{Agent, Cancel, Error, Identity, MemorySession, Registry};
+use ratom::{Agent, Cancel, Error, Identity, MemorySession, Registry, Session};
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key)
@@ -52,15 +52,14 @@ async fn live_parallel_instances_share_registry() {
         let base = base_url.clone();
         let model = model.clone();
         joins.push(tokio::spawn(async move {
-            let out = Agent::ask(job)
+            let agent = Agent::ask(job)
                 .tool(ratom::Bash::new())
                 .base_url(base)
                 .model(model)
                 .thinking(false)
                 .registry(reg2.clone())
-                .run_id(id.clone())
-                .run_with(&mut session)
-                .await;
+                .run_id(id.clone());
+            let out = session.run(agent).await;
             reg2.unregister(&id);
             (id, out, session.len())
         }));

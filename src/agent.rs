@@ -27,7 +27,6 @@ use crate::message::{Message, Part, Role, ToolCall, ToolCallDelta, ToolSpec, Usa
 #[cfg(feature = "control")]
 use crate::runtime::Registry;
 use crate::runtime::{RunId, new_run_id};
-use crate::session::{MemorySession, Session};
 use crate::tool::{
     ImageData, TOOL_RESULT_MAX_CHARS, Tool, ToolExecutor, ToolResult, Toolbox, truncate_marker,
     truncate_middle,
@@ -173,7 +172,7 @@ pub struct Agent {
 
     llm: Option<Box<dyn Llm>>,
     executor: Option<Box<dyn ToolExecutor>>,
-    hooks: Vec<Box<dyn LoopHook>>,
+    hooks: Vec<Arc<dyn LoopHook>>,
     on_event: Option<EventFn>,
     values: Extensions,
     #[cfg(feature = "control")]
@@ -355,7 +354,7 @@ impl Agent {
     /// 注册循环钩子；可重复调用，按 `priority()` 稳定升序执行。
     #[must_use]
     pub fn hook(mut self, hook: impl LoopHook + 'static) -> Self {
-        self.hooks.push(Box::new(hook));
+        self.hooks.push(Arc::new(hook));
         self
     }
 
@@ -367,6 +366,54 @@ impl Agent {
     }
 
     /// 注入运行时上下文值（按类型为键；同类型后注入覆盖）。
+    /// 宿主显式播种的起点（`history` / `resume`）；没播种时为 `None`。
+    pub(crate) fn start_messages(&self) -> Option<&[Message]> {
+        if self.history.is_empty() {
+            None
+        } else {
+            Some(&self.history)
+        }
+    }
+
+    /// 会话注入起点、运行标识、取消令牌与轮内钩子。
+    ///
+    /// 会话装配面覆盖 `Agent` 上同名的设置：带会话时「谁装配钩子、谁分配 run id」
+    /// 归驱动者，调用方在 `Agent` 上再叠一份会形成两个真相源。
+    pub(crate) fn inject_run(
+        mut self,
+        run_id: RunId,
+        cancel: Cancel,
+        hooks: Vec<Arc<dyn LoopHook>>,
+        start: Vec<Message>,
+    ) -> Self {
+        self.run_id = Some(run_id);
+        self.cancel = Some(cancel);
+        self.hooks = sort_hooks(hooks);
+        self.history = start;
+        self
+    }
+
+    /// 本次运行的首问；会话用它把问题落进消息线（事件基线不含首问）。
+    pub(crate) fn question_value(&self) -> Option<&str> {
+        self.question.as_deref()
+    }
+
+    /// 取走宿主的事件订阅者：会话驱动时由驱动层 fan-out 转发。
+    pub(crate) fn take_event(&mut self) -> Option<EventFn> {
+        self.on_event.take()
+    }
+
+    /// 已经指定的运行标识；没指定时为 `None`。
+    pub(crate) fn run_id_value(&self) -> Option<&RunId> {
+        self.run_id.as_ref()
+    }
+
+    /// 用语包，用于内核自己产生的文案（工具占位等）。
+    pub(crate) fn lang_value(&self) -> Lang {
+        self.lang
+    }
+
+    /// 附加一个可在工具里取用的值（同一类型后写覆盖先写）。
     pub fn value<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.values.insert(value);
         self
@@ -394,20 +441,12 @@ impl Agent {
         self
     }
 
-    /// 执行完整的多轮思考-工具循环，内置一个内存会话。
+    /// 执行完整的多轮思考-工具循环。
     ///
-    /// 等价于 `run_with(&mut MemorySession::default())`：语义是「这次对话不存」。
+    /// 这是「直接调用、不存」的路径：起点只有本 builder 上的 `ask` / `resume`，
+    /// 产物随 [`Outcome`] 交回。要存就由会话驱动：[`crate::Session::run`]。
     /// 失败时返回 [`Failure`]：错误与失败时刻的完整上下文绑在一起。
     pub async fn run(self) -> Result<Outcome, Failure> {
-        let mut session = MemorySession::default();
-        self.run_with(&mut session).await
-    }
-
-    /// 执行完整循环，历史从 `session` 读、成功的轮次写回 `session`。
-    ///
-    /// 唯一的执行路径由 `run()` 与它共用；换会话实现不换任何一行循环逻辑。
-    /// 提交只发生在「这一轮确定成功」之后：问人、取消、出错三条路径都不提交。
-    pub async fn run_with(self, session: &mut (dyn Session + Send)) -> Result<Outcome, Failure> {
         let Agent {
             system,
             question,
@@ -486,7 +525,7 @@ impl Agent {
             hooks: sort_hooks(hooks),
             on_event,
         };
-        let result = exec_loop(&cfg, llm.as_ref(), exec.as_ref(), &cx, session).await;
+        let result = exec_loop(&cfg, llm.as_ref(), exec.as_ref(), &cx).await;
 
         #[cfg(feature = "control")]
         if let Some(handle) = &entry {
@@ -506,7 +545,7 @@ struct RunCfg {
     params: ModelParams,
     max_iterations: usize,
     thinking: bool,
-    hooks: Vec<Box<dyn LoopHook>>,
+    hooks: Vec<Arc<dyn LoopHook>>,
     on_event: Option<EventFn>,
 }
 
@@ -542,7 +581,7 @@ fn append_messages(on_event: &Option<EventFn>, messages: &mut Vec<Message>, batc
     }
 }
 
-fn sort_hooks(hooks: Vec<Box<dyn LoopHook>>) -> Vec<Box<dyn LoopHook>> {
+fn sort_hooks(hooks: Vec<Arc<dyn LoopHook>>) -> Vec<Arc<dyn LoopHook>> {
     let mut hooks = hooks;
     hooks.sort_by_key(|h| h.priority());
     hooks
@@ -553,25 +592,12 @@ async fn exec_loop(
     llm: &dyn Llm,
     exec: &dyn ToolExecutor,
     cx: &RunCx,
-    session: &mut (dyn Session + Send),
 ) -> Result<Outcome, Failure> {
-    // 已提交历史只从会话来；事件不兼任它的第二份副本，所以起始部分一条都不广播。
-    let history = session
-        .get()
-        .map_err(|e| Failure::new(e, Arc::from(Vec::new())))?;
-    // 显式播种的起点必须与会话里已提交的部分前缀一致，否则提交游标没有意义。
-    if !cfg.history.is_empty() && !cfg.history.starts_with(&history) {
-        return Err(Failure::new(
-            Error::State("起点历史与会话前缀不一致".to_string()),
-            Arc::from(Vec::new()),
-        ));
-    }
-    let committed_base = cfg.system.is_some() as usize + history.len();
-    let mut messages = build_messages(cfg, history, committed_base)
+    // 起点全部来自 cfg：会话驱动时由会话注入，直连时由 builder 给出。
+    // 起始消息一条都不广播——事件流只覆盖本次运行新产生的消息。
+    let mut messages = build_messages(cfg)
         .await
         .map_err(|e| Failure::new(e, Arc::from(Vec::new())))?;
-    // 已提交游标：system 位（有则 1）+ 会话里已提交的部分。
-    let mut committed = committed_base;
     let tools: Vec<ToolSpec> = exec.tools(cx.lang());
     let mut usage = Usage::default();
     let mut last_abort: Option<String> = None;
@@ -658,11 +684,6 @@ async fn exec_loop(
 
         // ── 无工具调用：终局 ──
         if msg.tool_calls.is_empty() {
-            // 最后一轮也是成功的一轮，本轮新消息同样要落进会话。
-            if let Err(e) = commit(session, &mut committed, &messages) {
-                loop_err = Some(e);
-                break 'outer;
-            }
             let answer = msg.text();
             // 终局上下文只转换一次，Complete 与 Outcome 共用同一份 `Arc`。
             let context: Arc<[Message]> = Arc::from(messages);
@@ -819,11 +840,6 @@ async fn exec_loop(
         }
         // 本轮全部工具结束：把暂存的图片作为一条 user 消息追加进上下文。
         flush_images(&cfg.on_event, &mut messages, &mut pending_images);
-        // 本轮确定成功：把 [committed..] 逐条提交，然后推进游标。
-        if let Err(e) = commit(session, &mut committed, &messages) {
-            loop_err = Some(e);
-            break 'outer;
-        }
         emit(&cfg.on_event, Event::LoopEnd { iteration });
     }
 
@@ -1061,25 +1077,6 @@ fn finish_external(
         usage,
         run_id: cx.run_id().clone(),
     }
-}
-
-/// 提交：把 `messages[committed..]` 里除 system 之外的消息逐条写进会话，然后推进游标。
-///
-/// 只在「这一轮确定成功」之后调用。失败、取消、问人三条路径都不调用，
-/// 所以失败的一轮不会在会话里留下脏数据，重试仍是「原样」。
-fn commit(
-    session: &mut (dyn Session + Send),
-    committed: &mut usize,
-    messages: &[Message],
-) -> Result<(), Error> {
-    for msg in &messages[*committed..] {
-        if msg.role == Role::System {
-            continue; // system 由宿主每轮重建，不入会话，否则会重复
-        }
-        session.append(msg)?;
-    }
-    *committed = messages.len();
-    Ok(())
 }
 
 /// 请求前规范化 tool 调用配对。
@@ -1348,27 +1345,20 @@ impl MessageAcc {
     }
 }
 
-/// 拼起始消息序列：`system?` + 会话历史 + 首问 + 图片。
+/// 拼起始消息序列：`system?` + 起点历史 + 首问 + 图片。
 ///
-/// `committed_base` 是「已经算提交」的长度（system 位 + 会话历史）。图片只能并入
-/// 未提交区域的末尾 user 消息：一旦那条消息已在会话里，就另起一条，绝不改写已提交消息。
-async fn build_messages(
-    cfg: &RunCfg,
-    history: Vec<Message>,
-    committed_base: usize,
-) -> Result<Vec<Message>, Error> {
+/// 图片只并入本次追问的那条 user 消息；没有追问就另起一条，绝不改写历史里的消息。
+async fn build_messages(cfg: &RunCfg) -> Result<Vec<Message>, Error> {
     let mut messages = Vec::new();
     if let Some(system) = &cfg.system
         && !system.is_empty()
     {
         messages.push(Message::system(system.clone()));
     }
-    // 显式播种（`history` / `resume`）优先；否则以会话已提交历史为起点，再追加首问。
-    if cfg.history.is_empty() {
-        messages.extend(history);
-    } else {
-        messages.extend(cfg.history.iter().cloned());
-    }
+    // 起点（会话注入的历史、宿主播种的历史、首问、图片）都不广播：
+    // 事件流只覆盖本次运行新产生的对话，起点由会话或调用方自己持有。
+    messages.extend(cfg.history.iter().cloned());
+    let asked = cfg.question.as_ref().map(|_| messages.len());
     if let Some(question) = &cfg.question {
         messages.push(Message::user(question.clone()));
     }
@@ -1377,13 +1367,11 @@ async fn build_messages(
         for path in &cfg.images {
             parts.push(read_image_part(path).await?);
         }
-        // 图片是用户输入：末尾正好是未提交的 user 消息就并入，否则另起一条。
-        // 不能挂到 assistant / tool 消息上——那会把图片归给错误的一方。
-        let last_idx = messages.len().checked_sub(1);
-        match last_idx {
-            Some(i) if messages[i].role == Role::User && i >= committed_base => {
-                messages[i].content.extend(parts);
-            }
+        // 图片是用户输入：末尾正好是本次追问的 user 消息就并入，否则另起一条。
+        // 不能挂到 assistant / tool 消息上，也不能挂到历史里的 user 消息上——
+        // 那会把图片归给上一次追问。
+        match asked {
+            Some(i) if i == messages.len() - 1 => messages[i].content.extend(parts),
             _ => messages.push(Message::images(parts)),
         }
     }
@@ -1880,13 +1868,16 @@ mod tests {
             content_chunks("done"),
         ]);
         let (events, sink) = recorder();
+        use crate::session::{MemorySession, Session};
         let mut session = MemorySession::default();
-        let out = Agent::ask("hello")
-            .system("sys")
-            .tool(echo)
-            .llm(mock.clone())
-            .on_event(sink)
-            .run_with(&mut session)
+        let out = session
+            .run(
+                Agent::ask("hello")
+                    .system("sys")
+                    .tool(echo)
+                    .llm(mock.clone())
+                    .on_event(sink),
+            )
             .await
             .unwrap();
 
@@ -1907,7 +1898,7 @@ mod tests {
         assert_eq!(appended.iter().filter(|m| m.role == Role::Tool).count(), 1);
 
         // 会话里是已提交的全部对话（除 system）；再加上 system 就是终局上下文。
-        let committed = session.get().unwrap();
+        let committed = session.load().unwrap();
         assert_eq!(committed.len(), out.messages().len() - 1);
         assert_eq!(committed[0].role, Role::User);
         assert_eq!(committed[0].text(), "hello");

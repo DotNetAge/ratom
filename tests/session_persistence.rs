@@ -41,24 +41,26 @@ impl Llm for Scripted {
     }
 }
 
-/// 文件会话：`append` 追一行 JSON，`get` 读回全部。
+/// 文件会话：`append` 追一行 JSON，`load` 读回全部。
 struct FileSession {
     id: SessionId,
-    workdir: PathBuf,
+    dir: PathBuf,
     sponsor: Identity,
     responder: Identity,
     messages: Vec<Message>,
     path: PathBuf,
+    state: ratom::SessionState,
 }
 
 impl FileSession {
     fn open(path: &Path) -> Result<Self, Box<dyn Error>> {
         Ok(Self {
             id: SessionId::from_string("file-session"),
-            workdir: std::env::current_dir()?,
+            dir: std::env::current_dir()?,
             sponsor: Identity::Human("user".into()),
             responder: Identity::Agent("ratom".into()),
             messages: load(path)?,
+            state: ratom::SessionState::default(),
             path: path.to_path_buf(),
         })
     }
@@ -69,8 +71,16 @@ impl Session for FileSession {
         &self.id
     }
 
-    fn workdir(&self) -> &Path {
-        &self.workdir
+    fn workspace(&self) -> Option<&Path> {
+        Some(&self.dir)
+    }
+
+    fn state(&self) -> &ratom::SessionState {
+        &self.state
+    }
+
+    fn state_mut(&mut self) -> &mut ratom::SessionState {
+        &mut self.state
     }
 
     fn sponsor(&self) -> &Identity {
@@ -98,7 +108,7 @@ impl Session for FileSession {
         Ok(())
     }
 
-    fn get(&mut self) -> Result<Vec<Message>, RatomError> {
+    fn load(&mut self) -> Result<Vec<Message>, RatomError> {
         Ok(self.messages.clone())
     }
 }
@@ -122,7 +132,7 @@ fn load(path: &Path) -> Result<Vec<Message>, Box<dyn Error>> {
 async fn run_once(path: &Path, question: &str, reply: &'static str) -> Result<(), Box<dyn Error>> {
     let mut session = FileSession::open(path)?;
     let has_system = session
-        .get()?
+        .load()?
         .first()
         .is_some_and(|m| matches!(m.role, Role::System));
 
@@ -133,7 +143,7 @@ async fn run_once(path: &Path, question: &str, reply: &'static str) -> Result<()
     if !has_system {
         agent = agent.system("你是一个简洁的助手。");
     }
-    agent.run_with(&mut session).await?;
+    session.run(agent).await?;
     Ok(())
 }
 

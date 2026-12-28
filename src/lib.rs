@@ -72,7 +72,11 @@ pub use message::{Message, Part, Role, ToolCall, ToolCallDelta, ToolSpec, Usage}
 #[cfg(feature = "control")]
 pub use runtime::{Registry, RunHandle, Status};
 pub use runtime::{RunId, new_run_id};
-pub use session::{Identity, MemorySession, Session, SessionId};
+pub use session::{
+    CommitTracker, ContextPolicy, DEFAULT_CONTEXT_LIMIT, DEFAULT_PRESSURE_AT, Identity,
+    MemorySession, Prefix, Pressure, Rewind, Segment, Session, SessionFuture, SessionId,
+    SessionState, Slide, Turn, TurnStart, UsageLedger, WindowState,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use skill::fs::FsSkillRegistry;
 pub use skill::{

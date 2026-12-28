@@ -28,11 +28,12 @@ use ratom::{Agent, Bash, Error as RatomError, Identity, Message, Outcome, Sessio
 /// 一个文件会话：`get` 读全量、`append` 追一行。
 struct FileSession {
     id: SessionId,
-    workdir: PathBuf,
+    dir: PathBuf,
     sponsor: Identity,
     responder: Identity,
     messages: Vec<Message>,
     path: PathBuf,
+    state: ratom::SessionState,
 }
 
 impl FileSession {
@@ -41,10 +42,11 @@ impl FileSession {
         let workdir = std::env::current_dir()?;
         Ok(Self {
             id: SessionId::from_string("file-session"),
-            workdir,
+            dir: workdir,
             sponsor: Identity::Human("user".into()),
             responder: Identity::Agent("ratom".into()),
             messages: load(&path)?,
+            state: ratom::SessionState::default(),
             path,
         })
     }
@@ -55,8 +57,16 @@ impl Session for FileSession {
         &self.id
     }
 
-    fn workdir(&self) -> &Path {
-        &self.workdir
+    fn workspace(&self) -> Option<&Path> {
+        Some(&self.dir)
+    }
+
+    fn state(&self) -> &ratom::SessionState {
+        &self.state
+    }
+
+    fn state_mut(&mut self) -> &mut ratom::SessionState {
+        &mut self.state
     }
 
     fn sponsor(&self) -> &Identity {
@@ -85,7 +95,7 @@ impl Session for FileSession {
         Ok(())
     }
 
-    fn get(&mut self) -> Result<Vec<Message>, RatomError> {
+    fn load(&mut self) -> Result<Vec<Message>, RatomError> {
         Ok(self.messages.clone())
     }
 }
@@ -105,7 +115,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let mut session = FileSession::open(&path)?;
     let has_system = session
-        .get()?
+        .load()?
         .first()
         .is_some_and(|m| matches!(m.role, ratom::Role::System));
 
@@ -115,7 +125,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         agent = agent.system("你是一个简洁的助手。");
     }
 
-    let out = agent.run_with(&mut session).await?;
+    let out = session.run(agent).await?;
 
     match out {
         Outcome::Answer { text, usage, .. } => {
