@@ -2,7 +2,7 @@
 
 面向库使用者的完整说明：如何引入、配置、发起运行、读事件、处理终局、问人、取消、登记运行实例。所有 API 以当前 `src/` 为准，可运行示例在 `../examples/usage_guide.rs`。
 
-相关文档：项目总览见 [../README.md](../README.md)，命令行见 [../CLI.md](../CLI.md)，工具开发见 [TOOL_GUIDE.md](TOOL_GUIDE.md)，钩子见 [HOOK_GUIDE.md](HOOK_GUIDE.md)，设计取舍见 [DESIGN.md](DESIGN.md)，宿主侧文件会话实现参考见 [DESIGN-SESSION.md](DESIGN-SESSION.md)。
+相关文档：项目总览见 [../README.md](../README.md)，命令行见 [../CLI.md](../CLI.md)，工具开发见 [TOOL_GUIDE.md](TOOL_GUIDE.md)，钩子见 [HOOK_GUIDE.md](HOOK_GUIDE.md)，设计取舍见 [DESIGN.md](DESIGN.md)，文件会话格式与恢复规则见 [DESIGN-SESSION.md](DESIGN-SESSION.md)。
 
 ## 一、引入与 Feature 开关
 
@@ -304,7 +304,7 @@ let out = session.run(Agent::ask("那 tests 呢")).await?;   // 接着上一轮
 实现方要写的只有 `id` / `sponsor` / `responder` / `workspace` / `append` / `load` 与一对状态槽（`state` / `state_mut`）；用量账本、轮次、视图、钩子都由状态槽给默认实现。协议上不做批量追加、按区间读取、回滚——那会逼出部分提交，而事务语义正是要避免它。
 
 - `MemorySession`：进程内，跑完即弃；`run()` 的默认载体。
-- 内核不内置 `FileSession`：[DESIGN-SESSION.md](DESIGN-SESSION.md) 给出宿主侧参考规范（`.agents/sessions/` 下每会话一个 JSONL、崩溃残行处理、按 id 反向读恢复），`../examples/session.rs` 给出最小可运行范例。
+- 要落盘用 `FileSession`（库内，native）：`FileSessionStore::default()` 落在 `<cwd>/.agents/sessions`，每个会话一个 JSONL 加一个 `usage.jsonl` 旁路，格式与恢复规则见 [DESIGN-SESSION.md](DESIGN-SESSION.md) §4；`../examples/session.rs` 是最短用法。
 - 宿主也可自己实现 `Session`（远程、加密、共享存储），内核不知道差别。
 
 ## 十一、停下来问人
@@ -445,7 +445,7 @@ let out = Agent::ask("按技能给出的步骤做事")
 
 以下能力明确不在 ratom 内：
 
-- 上下文压缩：会话历史只追加，不截断、不淘汰、不改写。供应商 KV/前缀缓存以历史不可变为前提；token 控制只发生在进历史之前（预算、上限、重复调用闸门）
+- 摘要生成与语义压缩：库只提供视图游标（`window().base`）与阈值事件，摘什么、滑多少由宿主决定；历史行本身不改写。会话级范围操作只有两个显式入口：`rewind`（回收，物理截断到某一轮起）与 `fork`（分叉，复制前缀）
 - 多供应商 SDK：内置一种协议（OpenAI 兼容 SSE），其余后端实现 `Llm` trait
 
 ## 十八、模型面文案
@@ -474,7 +474,7 @@ let out = Agent::ask("…").tool(Bash::new()).use_zh().run().await?;
 | `examples/tool_guide.rs` | 参考工具集装配（`Toolkit` / `Preset`） | `cargo run --example tool_guide -- --check` |
 | `examples/hooks.rs` | 钩子基础示例 | `cargo run --example hooks -- "问题"` |
 | `examples/hook_guide.rs` | 钩子优先级、Append / Abort / Fail | `cargo run --example hook_guide -- --abort` |
-| `examples/session.rs` | `session.run(agent)` 与会话恢复 | `cargo run --example session -- /tmp/chat.jsonl 你好` |
+| `examples/session.rs` | `session.run(agent)` 与会话恢复 | `cargo run --example session -- 你好` |
 | [ratom-inpage](https://github.com/DotNetAge/ratom-inpage) | 独立项目：页内助手 `mount()` 一行挂载 + 悬浮面板 + 页面与 JS 工具（wasm 目标） | 构建与运行见其 [README](https://github.com/DotNetAge/ratom-inpage/blob/main/README.md) |
 
 真实端点运行示例：

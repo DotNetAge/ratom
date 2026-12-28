@@ -20,7 +20,7 @@
   <!-- ============ top metrics ============ -->
   <g>
     <rect x="60" y="56" width="275" height="62" rx="10" fill="#ecfdf5" stroke="#a7f3d0"/>
-    <text x="80" y="88" font-size="21" font-weight="700" fill="#047857" class="mono">19,539</text>
+    <text x="80" y="88" font-size="21" font-weight="700" fill="#047857" class="mono">21,899</text>
     <text x="178" y="88" font-size="12.5" fill="#059669">lines of Rust</text>
     <text x="80" y="107" class="sub">all of src/ — kernel and CLI included</text>
 
@@ -102,7 +102,7 @@
     <line x1="840" y1="472" x2="1196" y2="472" stroke="#f4f6f9"/>
     <circle cx="843" cy="500" r="3" fill="#8b5cf6"/><text x="856" y="505" class="row">Per-turn hook</text><text x="1196" y="505" text-anchor="end" class="code mono" fill="#7c3aed">LoopHook · BeforeLLM/AfterLLM</text>
     <line x1="840" y1="516" x2="1196" y2="516" stroke="#f4f6f9"/>
-    <circle cx="843" cy="544" r="3" fill="#8b5cf6"/><text x="856" y="549" class="row">Observation</text><text x="1196" y="549" text-anchor="end" class="code mono" fill="#7c3aed">.on_event(...) · 13 events</text>
+    <circle cx="843" cy="544" r="3" fill="#8b5cf6"/><text x="856" y="549" class="row">Observation</text><text x="1196" y="549" text-anchor="end" class="code mono" fill="#7c3aed">.on_event(...) · 14 events</text>
     <line x1="840" y1="560" x2="1196" y2="560" stroke="#f4f6f9"/>
     <circle cx="843" cy="588" r="3" fill="#8b5cf6"/><text x="856" y="593" class="row">Run control</text><text x="1196" y="593" text-anchor="end" class="code mono" fill="#7c3aed">Registry · RunHandle · cancel</text>
     <line x1="840" y1="604" x2="1196" y2="604" stroke="#f4f6f9"/>

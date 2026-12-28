@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## 目录
 
@@ -28,12 +28,12 @@ updated: 2026-12-26
 - 十八、模型面文案 [L481-L495]
 - 十九、完整可运行示例 [L496-L703]
   - 19.1 最小主程序：系统提示、历史、工具、事件、控制平面与终局 [L498-L578]
-  - 19.2 文件会话持久化：`FileSession` 完整实现 [L579-L703]
+  - 19.2 文件会话持久化：库内 `FileSession` 用法
 # Ratom 使用指南
 
 面向库使用者的完整说明：如何引入、配置、发起运行、读事件、处理终局、问人、取消、登记运行实例；第十九节给出两个完整可运行程序。
 
-相关文档（均在 ratom 仓库内）：项目总览见 `README.md`，命令行见 `CLI.md`，工具开发见 `docs/TOOL_GUIDE.md`，钩子见 `docs/HOOK_GUIDE.md`，设计取舍见 `docs/DESIGN.md`，宿主侧文件会话实现参考见 `docs/DESIGN-SESSION.md`。
+相关文档（均在 ratom 仓库内）：项目总览见 `README.md`，命令行见 `CLI.md`，工具开发见 `docs/TOOL_GUIDE.md`，钩子见 `docs/HOOK_GUIDE.md`，设计取舍见 `docs/DESIGN.md`，文件会话格式与恢复规则见 `docs/DESIGN-SESSION.md`。
 
 ## 一、引入与 Feature 开关
 
@@ -574,127 +574,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### 19.2 文件会话持久化：`FileSession` 完整实现
+### 19.2 文件会话持久化：库内 `FileSession`
+
+`ratom` 自带落盘实现，不用自己写：`FileSessionStore` 管档案目录（默认 `<cwd>/.agents/sessions`），`FileSession` 是 `Session` 实现（`src/session_fs.rs`，native only）。`base` / `fork` / 回收 / 用量旁路 / 委派兑现的完整契约在 `tests/file_session.rs`。
 
 ```rust
-use std::error::Error;
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use ratom::{Agent, Bash, FileSessionStore, Identity, Outcome, Session};
 
-use ratom::{Agent, Bash, Error as RatomError, Identity, Message, Outcome, Session, SessionId};
-
-/// 一个文件会话：`get` 读全量、`append` 追一行。
-struct FileSession {
-    id: SessionId,
-    workdir: PathBuf,
-    sponsor: Identity,
-    responder: Identity,
-    messages: Vec<Message>,
-    path: PathBuf,
-}
-
-impl FileSession {
-    fn open(path: impl Into<PathBuf>) -> Result<Self, Box<dyn Error>> {
-        let path = path.into();
-        let workdir = std::env::current_dir()?;
-        Ok(Self {
-            id: SessionId::from_string("file-session"),
-            workdir,
-            sponsor: Identity::Human("user".into()),
-            responder: Identity::Agent("ratom".into()),
-            messages: load(&path)?,
-            path,
-        })
-    }
-}
-
-impl Session for FileSession {
-    fn id(&self) -> &SessionId {
-        &self.id
-    }
-
-    fn workdir(&self) -> &Path {
-        &self.workdir
-    }
-
-    fn sponsor(&self) -> &Identity {
-        &self.sponsor
-    }
-
-    fn responder(&self) -> &Identity {
-        &self.responder
-    }
-
-    fn append(&mut self, msg: &Message) -> Result<(), RatomError> {
-        // 思考内容不回传：落盘前剥离（在克隆上改，不动内核手里那条）。
-        let mut stored = msg.clone();
-        stored.reasoning = None;
-        let line = serde_json::to_string(&stored)
-            .map_err(|e| RatomError::State(format!("序列化消息失败: {e}")))?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| RatomError::State(format!("打开会话文件失败: {e}")))?;
-        writeln!(file, "{line}").map_err(|e| RatomError::State(format!("写入会话失败: {e}")))?;
-        file.flush()
-            .map_err(|e| RatomError::State(format!("刷新会话失败: {e}")))?;
-        self.messages.push(stored);
-        Ok(())
-    }
-
-    fn get(&mut self) -> Result<Vec<Message>, RatomError> {
-        Ok(self.messages.clone())
-    }
-}
-
-/// 逐行读取会话文件；文件不存在视为空会话。
-fn load(path: &Path) -> Result<Vec<Message>, Box<dyn Error>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let mut messages = Vec::new();
-    for line in BufReader::new(std::fs::File::open(path)?).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        messages.push(serde_json::from_str(&line)?);
-    }
-    Ok(messages)
-}
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let mut session = FileSession::open("/tmp/chat.jsonl")?;
-    let has_system = session
-        .get()?
-        .first()
-        .is_some_and(|m| matches!(m.role, ratom::Role::System));
-
-    let mut agent = Agent::ask("你好，请用一句话介绍你自己").tool(Bash::new());
-    // 历史里已有 system 就不再设，避免重复。
-    if !has_system {
-        agent = agent.system("你是一个简洁的助手。");
-    }
-
-    let out = session.run(agent).await?;
-
-    match out {
-        Outcome::Answer { text, usage, .. } => {
-            println!("{text}\n\n[用量] {usage:?}");
-        }
-        Outcome::Stopped {
-            request, detail, ..
-        } => match (request, detail) {
-            (Some(req), _) => println!("需要回答: {req:?}"),
-            (None, Some(reason)) => println!("中止: {reason}"),
-            (None, None) => println!("已停止"),
-        },
-    }
-    Ok(())
-}
+let store = FileSessionStore::default();                  // 或 FileSessionStore::at("/data/sessions")
+let mut session = match store.latest()? {                 // 续最近一条；没有就新开
+    Some(id) => store.open(id.as_str())?,
+    None => store.create(
+        Identity::Human("user".into()),
+        Identity::Agent("ratom".into()),
+        Some(std::env::current_dir()?),                    // 工作区，与档案目录无关
+        None,
+    )?,
+};
+let has_system = session.load()?.first().is_some_and(|m| m.role == ratom::Role::System);
+let mut agent = Agent::ask("你好，请用一句话介绍你自己").tool(Bash::new());
+if !has_system { agent = agent.system("你是一个简洁的助手。"); }   // 已有 system 不再设
+let out = session.run(agent).await?;                     // 本次 run 的增量自动落盘
 ```
 
-两条规则：落盘是 `Session::append` 的职责，不要用 `on_event` 持久化（逐条落盘等于逐条提交，失败轮会留下脏数据）；历史里已有 `system` 时不要再 `.system(...)`。
+要换成别的存储（Redis、加密、远程）时，实现 `Session` 只需写七个成员（`id` / `sponsor` / `responder` / `workspace` / `append` / `load` + 一对状态槽）；要落用量就覆写 `record_turn`，要物理回收 / fork 就覆写 `rewind` / `prefix_upto`。
+
+两条规则：落盘是 `Session::append` 的职责（由驱动者在提交时调用），不要用 `on_event` 持久化（逐条落盘等于逐条提交，失败轮会留下脏数据）；历史里已有 `system` 时不要再 `.system(...)`。

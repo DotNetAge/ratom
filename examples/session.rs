@@ -1,135 +1,53 @@
-//! 会话持久化：把 [`Session`] 实现成 JSONL 文件，跑完即落盘、下次直接从文件恢复。
-//!
-//! 用法：
+//! 会话落盘：用库内 [`FileSession`] 跑一轮，跑完即落盘、下次从同一文件接着聊。
 //!
 //! ```bash
-//! cargo run --example session -- /tmp/chat.jsonl 你好
-//! cargo run --example session -- /tmp/chat.jsonl 接着说
+//! cargo run --example session -- 你好
+//! cargo run --example session -- 接着说
 //! ```
 //!
-//! 这个例子只演示一条规则：**落盘是 [`Session`] 的职责，不是事件的职责**。
+//! 档案落在 `<cwd>/.agents/sessions`（[`FileSessionStore::default`]），续最近一条；目录里
+//! 还没有会话就新开一条。这个例子演示的规则只有一条：**落盘是 [`Session`] 的职责，不是
+//! 事件的职责**——内核在「这一轮确定成功」之后才调 `append`，所以文件里永远只有成功轮次。
 //!
-//! 内核在「这一轮确定成功」之后才调 `append`，所以文件里永远只有成功轮次；
-//! 事件只做事务内的动态流（给界面看），宿主不该拿它当第二份存档——
-//! 那样既会重复落盘，也会把失败轮次写进去。
-//!
-//! 剩下两条由实现自己注意：
-//!
-//! 1. 历史里已有 `system` 时不要再调 `.system(...)`，否则上下文会出现两条 system。
-//! 2. `reasoning` 落盘即剥离，避免严格 OpenAI 兼容端点拒绝回传的思考内容。
+//! 两条由实现代劳、宿主不必再管：历史里已有 `system` 时不再注 system；`reasoning` 落盘即剥离。
 
 use std::error::Error;
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
 
-use ratom::{Agent, Bash, Error as RatomError, Identity, Message, Outcome, Session, SessionId};
-
-/// 一个文件会话：`get` 读全量、`append` 追一行。
-struct FileSession {
-    id: SessionId,
-    dir: PathBuf,
-    sponsor: Identity,
-    responder: Identity,
-    messages: Vec<Message>,
-    path: PathBuf,
-    state: ratom::SessionState,
-}
-
-impl FileSession {
-    fn open(path: impl Into<PathBuf>) -> Result<Self, Box<dyn Error>> {
-        let path = path.into();
-        let workdir = std::env::current_dir()?;
-        Ok(Self {
-            id: SessionId::from_string("file-session"),
-            dir: workdir,
-            sponsor: Identity::Human("user".into()),
-            responder: Identity::Agent("ratom".into()),
-            messages: load(&path)?,
-            state: ratom::SessionState::default(),
-            path,
-        })
-    }
-}
-
-impl Session for FileSession {
-    fn id(&self) -> &SessionId {
-        &self.id
-    }
-
-    fn workspace(&self) -> Option<&Path> {
-        Some(&self.dir)
-    }
-
-    fn state(&self) -> &ratom::SessionState {
-        &self.state
-    }
-
-    fn state_mut(&mut self) -> &mut ratom::SessionState {
-        &mut self.state
-    }
-
-    fn sponsor(&self) -> &Identity {
-        &self.sponsor
-    }
-
-    fn responder(&self) -> &Identity {
-        &self.responder
-    }
-
-    fn append(&mut self, msg: &Message) -> Result<(), RatomError> {
-        // 思考内容不回传：落盘前剥离（在克隆上改，不动内核手里那条）。
-        let mut stored = msg.clone();
-        stored.reasoning = None;
-        let line = serde_json::to_string(&stored)
-            .map_err(|e| RatomError::State(format!("序列化消息失败: {e}")))?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| RatomError::State(format!("打开会话文件失败: {e}")))?;
-        writeln!(file, "{line}").map_err(|e| RatomError::State(format!("写入会话失败: {e}")))?;
-        file.flush()
-            .map_err(|e| RatomError::State(format!("刷新会话失败: {e}")))?;
-        self.messages.push(stored);
-        Ok(())
-    }
-
-    fn load(&mut self) -> Result<Vec<Message>, RatomError> {
-        Ok(self.messages.clone())
-    }
-}
+use ratom::{Agent, Bash, FileSessionStore, Identity, Outcome, Session};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let mut args = std::env::args().skip(1);
-    let path = PathBuf::from(args.next().ok_or("用法: session <会话文件> [问题]")?);
-    let question: String = {
-        let rest: Vec<String> = args.collect();
-        if rest.is_empty() {
-            "你好，请用一句话介绍你自己".to_string()
-        } else {
-            rest.join(" ")
-        }
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let question = if words.is_empty() {
+        "你好，请用一句话介绍你自己".to_string()
+    } else {
+        words.join(" ")
     };
 
-    let mut session = FileSession::open(&path)?;
+    let store = FileSessionStore::default();
+    let mut session = match store.latest()? {
+        Some(id) => store.open(id.as_str())?,
+        None => store.create(
+            Identity::Human("user".into()),
+            Identity::Agent("ratom".into()),
+            Some(std::env::current_dir()?),
+            None,
+        )?,
+    };
+
     let has_system = session
         .load()?
         .first()
         .is_some_and(|m| matches!(m.role, ratom::Role::System));
-
     let mut agent = Agent::ask(question).tool(Bash::new());
-    // 历史里已有 system 就不再设，避免重复。
     if !has_system {
         agent = agent.system("你是一个简洁的助手。");
     }
 
-    let out = session.run(agent).await?;
-
-    match out {
+    let path = session.path().display().to_string();
+    match session.run(agent).await? {
         Outcome::Answer { text, usage, .. } => {
-            println!("{text}\n\n[用量] {usage:?}\n[会话] {}", path.display());
+            println!("{text}\n\n[用量] {usage:?}\n[会话] {path}");
         }
         Outcome::Stopped {
             request, detail, ..
@@ -140,20 +58,4 @@ async fn main() -> Result<(), Box<dyn Error>> {
         },
     }
     Ok(())
-}
-
-/// 逐行读取会话文件；文件不存在视为空会话。
-fn load(path: &Path) -> Result<Vec<Message>, Box<dyn Error>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let mut messages = Vec::new();
-    for line in BufReader::new(std::fs::File::open(path)?).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        messages.push(serde_json::from_str(&line)?);
-    }
-    Ok(messages)
 }

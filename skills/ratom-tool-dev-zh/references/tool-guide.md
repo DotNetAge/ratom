@@ -1,32 +1,33 @@
 ---
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## 目录
 
 - 一、工具在循环中的位置 [L33-L45]
 - 二、最小工具模板 [L46-L113]
   - 2.1 五个方法 [L100-L113]
-- 三、返回值：一种类型，三种配料 [L114-L178]
+- 三、返回值：一种类型，三种配料 [L114-L199]
   - 3.1 `ToolResult { text, images }` [L118-L125]
   - 3.2 `request: Some(ExternalInputRequest)` —— 要人回答 [L126-L148]
-  - 3.3 `Err(BoxError)` [L149-L178]
-- 四、参数解析 [L179-L204]
-- 五、读取运行时上下文 `RunCx` [L205-L288]
-- 六、取消与超时 [L289-L307]
-- 七、注册与执行器 [L308-L387]
-  - 7.1 `.tool(...)` 与内置 `Toolbox` [L310-L338]
-  - 7.2 自定义 `ToolExecutor` [L339-L387]
-- 八、内置 `Bash` 工具 [L388-L418]
-- 九、参考工具集（`tools` feature） [L419-L447]
-- 十、编写建议 [L448-L460]
-- 十一、测试工具 [L461-L490]
-- 十二、常见坑 [L491-L504]
-- 十三、完整可运行程序（停 → 补答复 → 重起） [L505-L624]
+  - 3.2b `request: Some(DelegateRequest)` —— 把活派出去 [L149-L169]
+  - 3.3 `Err(BoxError)` [L170-L199]
+- 四、参数解析 [L200-L225]
+- 五、读取运行时上下文 `RunCx` [L226-L309]
+- 六、取消与超时 [L310-L328]
+- 七、注册与执行器 [L329-L408]
+  - 7.1 `.tool(...)` 与内置 `Toolbox` [L331-L359]
+  - 7.2 自定义 `ToolExecutor` [L360-L408]
+- 八、内置 `Bash` 工具 [L409-L439]
+- 九、参考工具集（`tools` feature） [L440-L468]
+- 十、编写建议 [L469-L481]
+- 十一、测试工具 [L482-L511]
+- 十二、常见坑 [L512-L525]
+- 十三、完整可运行程序（停 → 补答复 → 重起） [L526-L644]
 # 工具开发指南
 
 说明如何为 `ratom` 编写自定义工具：`Tool` 协议、返回值的三种配料、参数校验、上下文读取、取消、授权请求、`Toolbox` 与自定义 `ToolExecutor`，并给出完整可运行程序。
 
-> 覆盖范围：`Tool::execute -> Result<ToolResult, BoxError>`、内核图片通道 / 结果兜底 / 只读并发、`bash` 的 `justification` 与 `prefix_rule`、`tools::error` 三段式回执与 `tools::args` 全层级参数归一化。`tools` feature 提供六个文件工具、`Toolkit` 与 `task_write` / `task_list` / `ask_user`；`skill`（内核 `src/skill.rs`）在 native 下默认按 `.agents/skills` → `~/.agents/skills` 发现，宿主注入 `SkillRegistry` 即覆盖；`mcp` 只解析 `.agents/mcp.json` → `~/.agents/mcp.json` 清单，客户端运行时归生态包。派发与多 Agent 编排不在本库（`DESIGN.md` §九）。
+> 覆盖范围：`Tool::execute -> Result<ToolResult, BoxError>`、内核图片通道 / 结果兜底 / 只读并发、`bash` 的 `justification` 与 `prefix_rule`、`tools::error` 三段式回执与 `tools::args` 全层级参数归一化。`tools` feature 提供六个文件工具、`Toolkit` 与 `task_write` / `task_list` / `ask_user` / `subagent`（最后一个不进任何预设）；`skill`（内核 `src/skill.rs`）在 native 下默认按 `.agents/skills` → `~/.agents/skills` 发现，宿主注入 `SkillRegistry` 即覆盖；`mcp` 只解析 `.agents/mcp.json` → `~/.agents/mcp.json` 清单，客户端运行时归生态包。派发与多 Agent 编排不在本库（`DESIGN.md` §九）。
 
 相关文档（均在 ratom 仓库内）：`docs/USAGE.md`（库使用）、`docs/HOOK_GUIDE.md`（钩子）、`docs/DESIGN.md`（设计）、`docs/DESIGN-TOOLS.md`（参考工具集）。
 
@@ -145,6 +146,27 @@ async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError
 - 宿主补答复的方式：在 `out.messages()` 副本上追加 `Message::tool(&req.tool_call_id, reply.as_tool_text())`，再 `Agent::resume(history)` 重起一次运行。完整流程见本文第十三节与 `ratom-usage-zh` 技能第八节。
 
 请求适用于「需要人决定是否放行」的工具；不要用 `std::thread::sleep` 或轮询等外部输入，那会占住循环且无法被取消。
+
+### 3.2b `request: Some(DelegateRequest)` —— 把活派出去
+
+同一条通路还有第二种单据：工具不自己执行任何 `Agent`，只上交「要做什么」，本轮收尾后由宿主调度：
+
+```rust
+use ratom::{DelegateRequest, DelegatedTask};
+
+Ok(ToolResult::delegate(DelegateRequest::new(vec![DelegatedTask {
+    id: "a".into(),
+    prompt: "查一下现在的价格".into(),        // 必须自足：子会话看不到本会话上下文
+    preset: None,                             // 建议，宿主可忽略
+    budget: None,
+}])))
+```
+
+- 走到这里的结果是 `Outcome::Stopped { reason: Delegated, request: Some(ExternalRequest::Delegate(req)), .. }`；`req.tool_call_id` 由内核回填。
+- 该轮照常提交（`tool_use` 必须被兑现）：同批未执行的调用补占位结果，被委派那条留空等宿主写真实结果。
+- 宿主兑现：按 `req.tasks` 起子会话（可并行），跑完用 `session.admit(&Message::tool(&req.tool_call_id, 汇总))` 写回消息线，再 `session.run(Agent::resume(session.load()?))` 续跑。
+- 一次调用可带多个任务；内核在本轮第一个交单就终止，拿到结果后要接着推理只能走上面的「写回再重起」，不要在同批再调一次。
+- 内核自带 `subagent` 工具（`tools` feature）就是这条路的最小实现，它故意不进任何预设：不处理 `Stop(Delegated)` 的宿主装它会把自己的派活当意外终止。
 
 ### 3.3 `Err(BoxError)`
 

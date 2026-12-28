@@ -17,6 +17,7 @@ use super::file::{EditTool, GlobTool, GrepTool, LsTool, ReadTool, WriteTool};
 use super::limits::FileLimits;
 use super::path::WorkDir;
 use super::state::{FileState, PermissionPolicy, TaskStore};
+use super::subagent::SubagentTool;
 use super::task::{TaskListTool, TaskWriteTool};
 
 /// 工具集预设：决定默认注册哪些工具。
@@ -153,6 +154,14 @@ impl Toolkit {
     /// 便于在 [`Toolkit::install`] 之外逐类追加；`Preset::Full` 已包含这两个工具。
     pub fn task_tools(&self, agent: Agent) -> Agent {
         agent.tool(TaskWriteTool::new()).tool(TaskListTool::new())
+    }
+
+    /// 注册声明式委派工具（`subagent`）。
+    ///
+    /// 刻意不在任何预设里：不处理 `Stop(Delegated)` 的宿主装了它，会把一次正常委派
+    /// 当成意外终止。想「用程序派活」不必装它；想让模型也能派活才装，并处理单据。
+    pub fn subagent_tool(&self, agent: Agent) -> Agent {
+        agent.tool(SubagentTool::new())
     }
 
     /// 技能注册表：宿主注入优先，否则 native 下使用默认文件系统发现。

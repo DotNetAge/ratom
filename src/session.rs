@@ -185,6 +185,18 @@ pub struct Prefix {
     pub end_seq: u64,
 }
 
+/// 子会话的来处：哪个会话、从它的哪个 `seq` 分出。
+///
+/// 归属只记在子侧。父侧要列子会话就回扫一遍，不落第二份真相——父侧那份缓存一旦
+/// 与子侧不一致，回收、删除就会互相牵连。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// 父会话。
+    pub parent: SessionId,
+    /// 分叉点：父会话前缀的末尾 `seq`。
+    pub from: u64,
+}
+
 /// 上下文压力的观测值：够算占用比，也够算滑多少。
 #[derive(Clone, Copy, Debug)]
 pub struct Pressure {
@@ -229,6 +241,7 @@ pub struct SessionState {
     ledger: UsageLedger,
     turns: Vec<Turn>,
     window: WindowState,
+    origin: Option<Origin>,
     /// 下一条消息的 `seq`。
     seq: u64,
     hooks: Vec<Arc<dyn LoopHook>>,
@@ -244,6 +257,7 @@ impl fmt::Debug for SessionState {
             .field("ledger", &self.ledger)
             .field("turns", &self.turns)
             .field("window", &self.window)
+            .field("origin", &self.origin)
             .field("seq", &self.seq)
             .field("context_limit", &self.context_limit)
             .field("pressure_at", &self.pressure_at)
@@ -257,6 +271,7 @@ impl Default for SessionState {
             ledger: UsageLedger::default(),
             turns: Vec::new(),
             window: WindowState::default(),
+            origin: None,
             seq: 0,
             hooks: Vec::new(),
             policy: None,
@@ -334,6 +349,61 @@ impl SessionState {
         at
     }
 
+    /// 落盘实现重建状态用：`load()` 之后把 `seq` / 轮次 / 视图 / 账本一次性装回去。
+    ///
+    /// 只认已经落盘的事实：传进来的轮次必须是文件中真实存在的那几轮，`seq` 必须是
+    /// 文件里消息的条数——重建是把磁盘上的东西搬到内存，不是补算。
+    pub fn restore(
+        &mut self,
+        seq: u64,
+        turns: Vec<Turn>,
+        window: WindowState,
+        ledger: UsageLedger,
+    ) {
+        self.seq = seq;
+        self.turns = turns;
+        self.window = window;
+        self.ledger = ledger;
+    }
+
+    /// 子会话的来处；主会话为 `None`。
+    pub fn origin(&self) -> Option<&Origin> {
+        self.origin.as_ref()
+    }
+
+    /// 声明子会话的来处（fork 与恢复时用）。
+    pub fn set_origin(&mut self, origin: Origin) {
+        self.origin = Some(origin);
+    }
+
+    /// 直接设定视图（宿主滑动、测试与恢复用）。`base` 必须是自洽起点，否则下一次
+    /// 请求的视图会切在半轮里；调用方用 [`SessionState::is_view_start`] 先行判断。
+    pub fn set_window(&mut self, base: u64, brief: Option<Arc<str>>) {
+        self.window = WindowState { base, brief };
+    }
+
+    /// 回收边界：`turn` 起往后全删，边界自动收到自洽处。
+    ///
+    /// 物理截断的实现方先用它拿到 `effective`（可能比请求更早），再按结果截文件，
+    /// 最后调 [`SessionState::truncate_to`] 收敛状态。
+    pub fn plan_rewind(&self, turn: usize) -> Rewind {
+        plan_rewind(&self.turns, turn)
+    }
+
+    /// 某个 `seq` 能不能当视图起点（落在某一轮的输入起点，且那一轮由外部起）。
+    ///
+    /// 宿主实现 `ContextPolicy` 时用它把 `at` 对齐到自洽边界，否则库会拒绝这次滑动。
+    pub fn is_view_start(&self, at: u64) -> bool {
+        is_self_consistent(&self.turns, at)
+    }
+
+    /// 物理截断后收敛状态：回收与 fork 的实现方截完文件就调这一下。
+    ///
+    /// `at_seq` 是保留的消息条数（也就是新的 `seq`），`keep_turns` 是保留的轮数。
+    pub fn truncate_to(&mut self, at_seq: u64, keep_turns: usize) {
+        self.after_truncate(at_seq, keep_turns);
+    }
+
     /// 截断后收拾三个伴生事实。
     fn after_truncate(&mut self, at_seq: u64, keep_turns: usize) {
         self.seq = at_seq;
@@ -394,6 +464,31 @@ pub trait Session: Send {
 
     /// 取出已提交的全部消息，顺序即追加顺序。**不裁剪**：视图由 [`Session::run`] 装配。
     fn load(&mut self) -> Result<Vec<Message>, Error>;
+
+    /// 宿主引入一条既有事实（外部结果，`needs_input` / 委派的兑现）。
+    ///
+    /// 与 `append` 的区别只有一个：它同时占用编号，于是下一次 `run` 的起点自然接在
+    /// 这条消息之后。不参与任何提交判定——提交的是模型这一轮说了什么，宿主写回的是
+    /// 别人已经回答了什么。返回这条消息的 `seq`。
+    fn admit(&mut self, msg: &Message) -> Result<u64, Error> {
+        let seq = self.state().seq();
+        self.append(msg)?;
+        self.state_mut().advance();
+        Ok(seq)
+    }
+
+    /// 子会话的来处；主会话为 `None`。
+    fn origin(&self) -> Option<&Origin> {
+        self.state().origin()
+    }
+
+    /// 一轮落成时被调用一次；用量旁路（如 `usage.jsonl`）由实现方在这里写。
+    ///
+    /// 默认空实现：不持久化轮次的会话（如 `MemorySession`）无需覆写。调用发生在
+    /// 轮次进入内存之前，返回错误即本轮作废、本次 `run` 以 `Error::State` 收尾。
+    fn record_turn(&mut self, _turn: &Turn) -> Result<(), Error> {
+        Ok(())
+    }
 
     /// 从某一轮起到末尾全部删除，边界自动收到自洽点。
     ///
@@ -568,7 +663,10 @@ impl CommitTracker {
             return;
         }
         let msgs = std::mem::take(&mut self.round);
-        let start = self.start.take().unwrap_or_else(|| classify(self.base_tail));
+        let start = self
+            .start
+            .take()
+            .unwrap_or_else(|| classify(self.base_tail));
         let tools = msgs
             .first()
             .map(|m| m.tool_calls.iter().map(|c| c.name.clone()).collect())
@@ -801,16 +899,18 @@ impl Session for MemorySession {
                 self.state.turns.len()
             )));
         }
+        // 与回收同一套边界：分叉点也必须落在自洽处，否则新会话开局带残缺工具对。
+        let keep = plan_rewind(&self.state.turns, turn).effective;
         let at = self
             .state
             .turns
-            .get(turn)
+            .get(keep)
             .map(|t| t.input.start)
             .unwrap_or(self.state.seq);
         Ok(Prefix {
             messages: self.messages[..at as usize].to_vec(),
-            turns: self.state.turns[..turn].to_vec(),
-            spent: sum_usage(&self.state.turns[..turn]),
+            turns: self.state.turns[..keep].to_vec(),
+            spent: sum_usage(&self.state.turns[..keep]),
             end_seq: at,
         })
     }
@@ -830,10 +930,7 @@ impl Session for MemorySession {
 
 /// 开一次运行：取起点、装钩子、订阅提交、按边界提交，再处置阈值。
 async fn drive(session: &mut dyn Session, agent: Agent) -> Result<Outcome, Failure> {
-    let run = agent
-        .run_id_value()
-        .cloned()
-        .unwrap_or_else(new_run_id);
+    let run = agent.run_id_value().cloned().unwrap_or_else(new_run_id);
     let lang = agent.lang_value();
     let cancel = session.state().cancel().clone();
     let hooks = session.hooks().to_vec();
@@ -956,11 +1053,9 @@ fn commit_segments(
             session.append(msg)?;
             session.state_mut().advance();
         }
-        let st = session.state_mut();
-        let index = st.turns.len();
         let output = start_seq;
-        st.turns.push(Turn {
-            index,
+        let turn = Turn {
+            index: session.state().turns.len(),
             run: run.clone(),
             iteration: seg.iteration,
             input: start_seq..output,
@@ -969,7 +1064,10 @@ fn commit_segments(
             start: seg.start,
             usage: seg.usage,
             duration: seg.duration,
-        });
+        };
+        // 先落旁路再入内存：落盘失败即本轮作废，不给「内存有、磁盘无」的中间态。
+        session.record_turn(&turn)?;
+        session.state_mut().turns.push(turn);
     }
     Ok(())
 }
@@ -1045,16 +1143,16 @@ fn fallback_slide(turns: &[Turn], prompt_tokens: u32, limit: u32) -> Slide {
 }
 
 fn sum_usage(turns: &[Turn]) -> Usage {
-    turns.iter().filter_map(|t| t.usage).fold(
-        Usage::default(),
-        |acc, u| {
+    turns
+        .iter()
+        .filter_map(|t| t.usage)
+        .fold(Usage::default(), |acc, u| {
             let mut next = acc;
             next.prompt_tokens += u.prompt_tokens;
             next.completion_tokens += u.completion_tokens;
             next.total_tokens += u.total_tokens;
             next
-        },
-    )
+        })
 }
 
 fn plan_rewind(turns: &[Turn], turn: usize) -> Rewind {

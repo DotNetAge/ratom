@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Contents
 
@@ -28,7 +28,7 @@ updated: 2026-12-26
 - 18. Model-Facing Text [L481-L495]
 - 19. Complete Runnable Examples [L496-L703]
   - 19.1 Minimal main program: system prompt, history, tools, events, control plane and outcomes [L498-L578]
-  - 19.2 File session persistence: complete `FileSession` implementation [L579-L703]
+  - 19.2 File session persistence: the kernel ships `FileSession`
 # Ratom Usage Guide
 
 A complete guide for library users: how to add the crate, configure it, start runs, read events, handle outcomes, ask a human, cancel, and register run instances; section 19 gives two complete runnable programs.
@@ -335,7 +335,7 @@ let out = session.run(Agent::ask("And the tests?")).await?;   // continues the t
 An implementation writes seven members: `id` / `sponsor` / `responder` / `workspace` / `append` / `load` plus the state slots `state` / `state_mut`; usage ledger, turns, view and hooks are default methods projected from the state. The protocol deliberately offers no batch append, range read or rollback — that would force partial commits, and transaction semantics exist precisely to avoid that.
 
 - `MemorySession`: in-process, discarded once the run ends; the default carrier of `run()`.
-- The kernel does not ship `FileSession`: `docs/DESIGN-SESSION.md` gives the host-side reference specification (one JSONL per session under `.agents/sessions/`, handling of crash-truncated lines, reverse-read recovery by id), and section 19 gives a complete runnable JSONL `FileSession` implementation.
+- Use the shipped `FileSession` (native only): `FileSessionStore::default()` archives under `<cwd>/.agents/sessions`, one JSONL per session plus a `usage.jsonl` sidecar; the file format and recovery rules are in `docs/DESIGN-SESSION.md` section 4, and section 19 above shows the shortest usage.
 - The host may also implement `Session` itself (remote, encrypted, shared storage); the kernel cannot tell the difference.
 
 ## 11. Stopping to Ask a Human
@@ -574,127 +574,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### 19.2 File session persistence: complete `FileSession` implementation
+### 19.2 File session persistence: the kernel ships `FileSession`
+
+No implementation needed: `FileSessionStore` owns the archive root (default `<cwd>/.agents/sessions`) and `FileSession` implements `Session` (`src/session_fs.rs`, native only). The full contract for `base`, `fork`, rewind, the usage sidecar and delegation fulfillment lives in `tests/file_session.rs`.
 
 ```rust
-use std::error::Error;
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use ratom::{Agent, Bash, FileSessionStore, Identity, Outcome, Session};
 
-use ratom::{Agent, Bash, Error as RatomError, Identity, Message, Outcome, Session, SessionId};
-
-/// A file session: `get` reads everything, `append` appends one line.
-struct FileSession {
-    id: SessionId,
-    workdir: PathBuf,
-    sponsor: Identity,
-    responder: Identity,
-    messages: Vec<Message>,
-    path: PathBuf,
-}
-
-impl FileSession {
-    fn open(path: impl Into<PathBuf>) -> Result<Self, Box<dyn Error>> {
-        let path = path.into();
-        let workdir = std::env::current_dir()?;
-        Ok(Self {
-            id: SessionId::from_string("file-session"),
-            workdir,
-            sponsor: Identity::Human("user".into()),
-            responder: Identity::Agent("ratom".into()),
-            messages: load(&path)?,
-            path,
-        })
-    }
-}
-
-impl Session for FileSession {
-    fn id(&self) -> &SessionId {
-        &self.id
-    }
-
-    fn workdir(&self) -> &Path {
-        &self.workdir
-    }
-
-    fn sponsor(&self) -> &Identity {
-        &self.sponsor
-    }
-
-    fn responder(&self) -> &Identity {
-        &self.responder
-    }
-
-    fn append(&mut self, msg: &Message) -> Result<(), RatomError> {
-        // Thinking content is not echoed back: strip it before persisting (edit the clone, not the one the kernel holds).
-        let mut stored = msg.clone();
-        stored.reasoning = None;
-        let line = serde_json::to_string(&stored)
-            .map_err(|e| RatomError::State(format!("failed to serialize message: {e}")))?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| RatomError::State(format!("failed to open session file: {e}")))?;
-        writeln!(file, "{line}").map_err(|e| RatomError::State(format!("failed to write session: {e}")))?;
-        file.flush()
-            .map_err(|e| RatomError::State(format!("failed to flush session: {e}")))?;
-        self.messages.push(stored);
-        Ok(())
-    }
-
-    fn get(&mut self) -> Result<Vec<Message>, RatomError> {
-        Ok(self.messages.clone())
-    }
-}
-
-/// Read the session file line by line; a missing file counts as an empty session.
-fn load(path: &Path) -> Result<Vec<Message>, Box<dyn Error>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let mut messages = Vec::new();
-    for line in BufReader::new(std::fs::File::open(path)?).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        messages.push(serde_json::from_str(&line)?);
-    }
-    Ok(messages)
-}
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let mut session = FileSession::open("/tmp/chat.jsonl")?;
-    let has_system = session
-        .get()?
-        .first()
-        .is_some_and(|m| matches!(m.role, ratom::Role::System));
-
-    let mut agent = Agent::ask("Hello, introduce yourself in one sentence").tool(Bash::new());
-    // If the history already has system, do not set it again to avoid duplication.
-    if !has_system {
-        agent = agent.system("You are a concise assistant.");
-    }
-
-    let out = session.run(agent).await?;
-
-    match out {
-        Outcome::Answer { text, usage, .. } => {
-            println!("{text}\n\n[usage] {usage:?}");
-        }
-        Outcome::Stopped {
-            request, detail, ..
-        } => match (request, detail) {
-            (Some(req), _) => println!("needs an answer: {req:?}"),
-            (None, Some(reason)) => println!("aborted: {reason}"),
-            (None, None) => println!("stopped"),
-        },
-    }
-    Ok(())
-}
+let store = FileSessionStore::default();                 // or FileSessionStore::at("/data/sessions")
+let mut session = match store.latest()? {                // resume the latest one; start one if none
+    Some(id) => store.open(id.as_str())?,
+    None => store.create(
+        Identity::Human("user".into()),
+        Identity::Agent("ratom".into()),
+        Some(std::env::current_dir()?),                  // the workspace, not the archive root
+        None,
+    )?,
+};
+let has_system = session.load()?.first().is_some_and(|m| m.role == ratom::Role::System);
+let mut agent = Agent::ask("Hello, introduce yourself in one sentence").tool(Bash::new());
+if !has_system { agent = agent.system("You are a concise assistant."); }
+let out = session.run(agent).await?;                     // committed turns are persisted automatically
 ```
 
-Two rules: persisting is the job of `Session::append`, do not persist with `on_event` (persisting entry by entry equals committing entry by entry, and a failed turn leaves dirty data); when the history already contains `system`, do not call `.system(...)` again.
+To plug in another store (Redis, encrypted, remote), implement `Session` with seven members (`id` / `sponsor` / `responder` / `workspace` / `append` / `load` plus the two state slots); override `record_turn` to persist usage and `rewind` / `prefix_upto` for physical truncation and forking.
+
+Two rules: persisting is the job of `Session::append`, called by the driver when a segment is committed — never persist from `on_event` (entry-by-entry persistence equals entry-by-entry commit, and a failed turn leaves dirty data). When the history already contains `system`, do not call `.system(...)` again.

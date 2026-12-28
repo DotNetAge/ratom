@@ -91,7 +91,7 @@ async fn main() -> Result<(), ratom::Error> {
 cargo run --example usage_guide          # API 全景
 cargo run --example stream -- "你好"     # 打印完整事件流
 cargo run --example custom_tool          # 自定义工具 + 授权 + 重起
-cargo run --example session -- /tmp/chat.jsonl "你好"   # 会话落盘
+cargo run --example session -- "你好"      # 会话落盘
 ```
 
 ## 内核与生态
@@ -102,15 +102,15 @@ ratom 只固定一件事：ReAct 循环。这是所有 Agent 应用共用的骨�
 
 所以内核不预设这些模块的实现，只保证每个位置都能整块接上：
 
-- 会话持久化：文件、数据库、远程、加密各有取舍
+- 会话持久化：库自带内存与文件（JSONL）两种实现和 `Session` 协议；数据库、远程、加密由你补，各有取舍
 - 上下文管理：压缩策略取决于你的历史形态与成本模型
 - 模型接入：各家线协议与扩展键差异仍在扩大
 - 工具与技能来源：静态注册、动态注册、远程代理是三种形态
 - Agent 运行管理：编排语义属于业务，不属于循环
 
-这些位置由独立包或你自己的实现填充。内核不内置编排、不内置存储、不内置沙箱，因此也没有替你藏起来的决定。
+这些位置由独立包或你自己的实现填充。内核不内置编排、不内置沙箱，唯一替你定下的存储决定是不得不定的那一个：`Session` 协议加内存与文件两种实现。四处例外（会话协议、只读批次并发、瞬时故障重发、委派单据）在 `DESIGN.md` 与 `AGENTS.md` 里写明，其余没有替你藏起来的决定。
 
-同一条赛道上的库，取向各不相同，选错了方向会一直在跟它较劲。rig-core 自述是 opinionated 的库：提供商抽象、向量检索直接做在库里，派生宏随默认 features 打开，crate 内约 10.8 万行 Rust，该版本要求 Rust 1.97.1（以上取自 crates.io 0.47.2 公开元数据）。ratom 相反：src 下 1.9 万行，MSRV 停在 1.88，默认只带一条 OpenAI 兼容 SSE 与一套 ReAct 循环。要的是把提供商、检索、编排都替你抽象好，选前者；要的是这些位置空着等你填、并且整块能塞进宿主进程或浏览器，选 ratom。
+同一条赛道上的库，取向各不相同，选错了方向会一直在跟它较劲。rig-core 自述是 opinionated 的库：提供商抽象、向量检索直接做在库里，派生宏随默认 features 打开，crate 内约 10.8 万行 Rust，该版本要求 Rust 1.97.1（以上取自 crates.io 0.47.2 公开元数据）。ratom 相反：src 下 2.2 万行，MSRV 停在 1.88，默认只带一条 OpenAI 兼容 SSE 与一套 ReAct 循环。要的是把提供商、检索、编排都替你抽象好，选前者；要的是这些位置空着等你填、并且整块能塞进宿主进程或浏览器，选 ratom。
 
 ## 技能
 
@@ -132,7 +132,7 @@ cp -r ratom/skills/ratom-* ~/.agents/skills/
 |---|---|
 | release 二进制 | 4.9 MB |
 | 直接依赖 | 6 个 |
-| 源码 | 1.9 万行 Rust |
+| 源码 | 2.2 万行 Rust |
 | 后台进程 | 无 |
 | 绑定的异步运行时 | 无（公开 API 不出现 tokio 类型） |
 
@@ -200,7 +200,7 @@ cargo binstall ratom   # 预编译二进制，装进 ~/.cargo/bin
 
 ## 测试
 
-`cargo test` 库测试 196 个，默认不触网；`--features tools` 下达 285 个。真实端点联调通过 `RATOM_BASE_URL` 显式开启。
+`cargo test` 库测试 191 个，默认不触网；`--all-features` 下达 282 个。真实端点联调通过 `RATOM_BASE_URL` 显式开启。
 
 ## 状态
 

@@ -117,6 +117,27 @@ async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError
 
 请求适用于「需要人决定是否放行」的工具；不要用 `std::thread::sleep` 或轮询等外部输入，那会占住循环且无法被取消。
 
+### 3.2b `request: Some(DelegateRequest)` —— 把活派出去
+
+同一条通路还有第二种单据：工具不执行任何 `Agent`，只上交「要做什么」，本轮收尾后由宿主调度：
+
+```rust
+use ratom::{DelegateRequest, DelegatedTask};
+
+Ok(ToolResult::delegate(DelegateRequest::new(vec![DelegatedTask {
+    id: "a".into(),
+    prompt: "查一下价格".into(),        // 必须自足：子会话看不到本会话上下文
+    preset: None,                        // 建议，宿主可忽略
+    budget: None,
+}])))
+```
+
+- 走到这里的结果是 `Outcome::Stopped { reason: Delegated, request: Some(ExternalRequest::Delegate(req)), .. }`；`req.tool_call_id` 由内核回填。
+- 该轮照常提交（`tool_use` 必须被兑现），同批未执行的 `tool_call` 补占位结果，被委派那条留空等宿主写真实结果。
+- 宿主兑现：按 `req.tasks` 起子会话并行跑，跑完用 `session.admit(&Message::tool(&req.tool_call_id, 汇总))` 写回消息线，再 `session.run(Agent::resume(session.load()?))` 续跑。
+- 一次调用可带多个任务（`tasks` 是数组），内核在本轮第一个交单就终止；要在拿到结果后继续推理，必须走上面的「写回结果再重起」，不要在同批再调一次。
+- 内核自带 `subagent` 工具（`tools` feature）就是这条路的最小实现，它故意不进任何预设：不处理 `Stop(Delegated)` 的宿主装它会把自己的派活当意外终止。
+
 ### 3.3 `Err(BoxError)`
 
 返回 `Err` 的场景：
@@ -142,6 +163,7 @@ async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError
 | 正常完成 | `Ok(ToolResult::text(text))` | `text` | `true` |
 | 业务上拒绝/参数错误 | `Err(e)` | `工具执行失败: <e>` | `false` |
 | 需要人回答 | `Ok(ToolResult::needs_input(request))` | 本次运行收尾，等宿主补答复 | 不发 `ToolExecEnd` |
+| 需要派活给别人 | `Ok(ToolResult::delegate(request))` | 本次运行收尾，等宿主调度并回写结果 | 不发 `ToolExecEnd` |
 
 工具 MUST 自行避免 panic；内核用 `futures::FutureExt::catch_unwind` 兜底，把 panic 转成带「下一步」的错误文本回传模型，run 不中断——但兜底不是许可：`unwrap()`、越界索引、除零仍属缺陷。
 

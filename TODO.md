@@ -2,9 +2,8 @@
 
 ## 一、可选增强
 
-1. **零额外轮次的授权执行**：现为「重入式」——工具发请求、运行收尾、宿主补答复、模型下一轮重调。若将来想省掉那一轮，需要内核提供 resume-execute 能力（宿主批准后由内核用原参数执行并按真实结果续跑）。当前明确不做，指针：`DESIGN.md` §5.3。
+1. **`ref` 节点消费**：视图拼装时按 `status`（`ok` / `pending` / `failed`）渲染 `base` 之前被跳过的区间；当前 `FileSession` 只认 `base` + `brief`。验收：`tests/file_session.rs` 补一条「`ref` 落在 `base` 之前被忽略、之后被渲染」的用例。指针：`DESIGN-SESSION.md` §4.4、§5.8、§十。
 
-## 二、会话驱动改造与委派通路
+## 二、明确不做（记录备查，不是待办）
 
-2. 实施项只有一处登记：`docs/DESIGN-SESSION.md` §十 与 `docs/DESIGN-TOOLS.md` §十二，一行一条，完成即删。
-3. 军规同步（`AGENTS.md` §2 / §3、`HOOK_GUIDE.md`、`USAGE.md`、`README`、`CLI.md`）属于上述任务的一部分，不在此重复登记。
+2. **零额外轮次的授权执行**：现为「重入式」——工具发请求、运行收尾、宿主补答复、模型下一轮重调。省掉这一轮需要内核提供 resume-execute。指针：`DESIGN.md` §2.5。

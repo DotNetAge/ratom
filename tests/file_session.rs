@@ -1,0 +1,752 @@
+//! 文件会话参考实现与契约：单一 JSONL 事件流 + 旁路用量台账。
+//!
+//! 记录形状按 `docs/DESIGN-SESSION.md` §4：`open` 首行、`msg` 一行一条已提交消息、
+//! `base` 是视图游标（最后一条生效）、`fork` 由父线声明派生。不认识的 `t` 一律忽略，
+//! 因此 `ref` 这类宿主扩展记录不会破坏读取。
+//!
+//! 契约：文件内容 === 已提交轮次，一个不多一个不少；重建只搬磁盘上的事实，不补算。
+
+use std::error::Error;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use futures::stream;
+#[cfg(feature = "tools")]
+use ratom::ToolCallDelta;
+use ratom::{
+    Agent, ChatRequest, Chunk, FileSessionStore, Identity, Llm, LlmError, LlmStream, Message,
+    RunCx, Session, TurnStart, Usage, WindowState,
+};
+#[cfg(feature = "tools")]
+use serde_json::json;
+
+// ─────────────────────────── 脚本化模型 ───────────────────────────
+
+/// 按调用顺序回放；顺带记下每次请求的上下文，用来断言「视图」。
+#[derive(Clone)]
+struct Scripted {
+    replies: Arc<Vec<&'static str>>,
+    usage: Option<Usage>,
+    seen: Arc<Mutex<Vec<Vec<Message>>>>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Scripted {
+    fn new(replies: Vec<&'static str>) -> Self {
+        Self {
+            replies: Arc::new(replies),
+            usage: None,
+            seen: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn with_usage(mut self, usage: Usage) -> Self {
+        self.usage = Some(usage);
+        self
+    }
+
+    fn last_request(&self) -> Vec<Message> {
+        self.seen
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl Llm for Scripted {
+    async fn stream(&self, _cx: &RunCx, req: ChatRequest) -> Result<LlmStream, LlmError> {
+        self.seen.lock().unwrap().push(req.messages.clone());
+        let i = self.calls.fetch_add(1, Ordering::Relaxed);
+        let text = self.replies.get(i).copied().unwrap_or("done");
+        let chunks = vec![
+            Chunk::Thinking("内部推理".into()),
+            Chunk::Content(text.into()),
+            Chunk::Done {
+                finish_reason: "stop".into(),
+                usage: self.usage,
+            },
+        ];
+        Ok(Box::pin(stream::iter(
+            chunks.into_iter().map(Ok::<_, LlmError>),
+        )))
+    }
+}
+
+fn tmp_root(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ratom-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+// ─────────────────────────── 契约 ───────────────────────────
+
+#[tokio::test]
+async fn file_shares_one_event_stream_per_session() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("stream"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let path = session.path().to_path_buf();
+
+    let llm = Scripted::new(vec!["一", "二"]).with_usage(Usage {
+        prompt_tokens: 100,
+        completion_tokens: 10,
+        total_tokens: 110,
+    });
+    session.run(Agent::ask("问一").llm(llm.clone())).await?;
+    session.run(Agent::ask("问二").llm(llm.clone())).await?;
+
+    // 首行 open，其后一行一条消息，行数 = 1 + 4
+    let text = fs::read_to_string(&path)?;
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 5, "open + 两问两答: {text}");
+    assert!(lines[0].contains("\"t\":\"open\""));
+    assert!(
+        !text.contains("reasoning"),
+        "落盘必须剥离 reasoning: {text}"
+    );
+    assert!(!text.contains("\"usage\""), "msg 行不得含用量: {text}");
+
+    // 重开：消息与轮次都从磁盘重建，用量在旁路
+    let mut reopened = store.open(session.id().as_str())?;
+    assert_eq!(reopened.load()?.len(), 4);
+    assert_eq!(reopened.turns().len(), 2);
+    assert_eq!(reopened.usages().spent.total_tokens, 220);
+    assert_eq!(
+        reopened.turns()[0].start,
+        TurnStart::Prompt,
+        "轮次起点是从磁盘重建出来的"
+    );
+    assert!(reopened.usages().last_prompt_tokens.is_none());
+
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rewind_truncates_file_and_releases_seq() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("rewind"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let llm = Scripted::new(vec!["一", "二", "三"]).with_usage(Usage {
+        prompt_tokens: 10,
+        completion_tokens: 1,
+        total_tokens: 11,
+    });
+    for q in ["问一", "问二", "问三"] {
+        session.run(Agent::ask(q).llm(llm.clone())).await?;
+    }
+
+    let r = session.rewind(1)?;
+    assert_eq!((r.requested, r.effective, r.dropped_turns), (1, 1, 2));
+    assert_eq!(session.load()?.len(), 2);
+    assert_eq!(session.turns().len(), 1);
+    // 编号释放：下一条消息仍从 seq 2 起，文件里不跳号
+    let text = fs::read_to_string(session.path())?;
+    assert!(text.contains("\"seq\":1"), "{text}");
+    assert!(!text.contains("\"seq\":3"), "被删区间不得留行: {text}");
+
+    // 重开仍是一致状态
+    let mut reopened = store.open(session.id().as_str())?;
+    assert_eq!(reopened.load()?.len(), 2);
+    assert_eq!(reopened.turns().len(), 1);
+
+    // 接着聊：编号继续用 2
+    session.run(Agent::ask("重问").llm(llm.clone())).await?;
+    let text = fs::read_to_string(session.path())?;
+    assert!(text.contains("\"seq\":2"), "编号复用而不是跳号: {text}");
+
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fork_copies_prefix_and_records_child_side_parent() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("fork"));
+    let mut parent = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let llm = Scripted::new(vec!["一", "二"]).with_usage(Usage {
+        prompt_tokens: 7,
+        completion_tokens: 1,
+        total_tokens: 8,
+    });
+    parent.run(Agent::ask("问一").llm(llm.clone())).await?;
+    parent.run(Agent::ask("问二").llm(llm.clone())).await?;
+
+    let mut child = store.fork(
+        &parent,
+        1,
+        Identity::Human("ray".into()),
+        Identity::Agent("b".into()),
+    )?;
+    assert_eq!(child.load()?.len(), 2, "子会话拿父线前 2 条");
+    assert_eq!(child.turns().len(), 1);
+    assert_eq!(child.usages().spent.total_tokens, 8, "前缀账随前缀复制");
+
+    // 归属只记子侧
+    let origin = child.origin().expect("子会话记录来处");
+    assert_eq!(origin.parent, *parent.id());
+    assert_eq!(origin.from, 2);
+    assert_eq!(store.children(parent.id())?, vec![child.id().clone()]);
+    assert_eq!(
+        store.children_at(parent.id(), 2)?,
+        vec![child.id().clone()],
+        "第 0 轮派生了这一个"
+    );
+    assert!(store.children_at(parent.id(), 4)?.is_empty());
+    // 父线留一条 fork 记录（声明自己派生过）
+    let text = fs::read_to_string(parent.path())?;
+    assert!(text.contains("\"t\":\"fork\""), "{text}");
+
+    // 两边独立演化：子会话再聊不影响父线
+    child.run(Agent::ask("子问").llm(llm.clone())).await?;
+    assert_eq!(parent.load()?.len(), 4);
+    assert_eq!(child.load()?.len(), 4);
+
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn base_record_crops_view_and_carries_brief() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("base"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let llm = Scripted::new(vec!["一", "二", "三"]);
+    session.run(Agent::ask("问一").llm(llm.clone())).await?;
+    session.run(Agent::ask("问二").llm(llm.clone())).await?;
+
+    // 宿主滑动：游标移到第 2 条消息处，并给一句摘要
+    let turns = session.turns().to_vec();
+    let ledger = session.usages().clone();
+    session.state_mut().restore(
+        4,
+        turns,
+        WindowState {
+            base: 2,
+            brief: Some(Arc::from("前面聊过两轮")),
+        },
+        ledger,
+    );
+    session.persist_window()?;
+
+    // 重开：游标与摘要都从磁盘回来
+    let mut reopened = store.open(session.id().as_str())?;
+    assert_eq!(reopened.window().base, 2);
+    assert_eq!(reopened.window().brief.as_deref(), Some("前面聊过两轮"));
+
+    let llm = Scripted::new(vec!["三"]);
+    reopened.run(Agent::ask("问三").llm(llm.clone())).await?;
+    let sent = llm.last_request();
+    // 视图 = 一条摘要横幅 + 从 base 起的后缀 + 本问
+    assert!(
+        sent[0].text().contains("前面聊过两轮"),
+        "摘要应作为首条横幅: {:?}",
+        sent.iter().map(Message::text).collect::<Vec<_>>()
+    );
+    assert_eq!(sent.len(), 4, "横幅 + 后两条 + 本问: {sent:?}");
+    assert_eq!(sent[1].text(), "问二");
+
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_records_are_ignored_not_fatal() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("unknown"));
+    let session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let path = session.path().to_path_buf();
+    let id = session.id().as_str().to_string();
+    drop(session);
+
+    // 宿主扩展记录（`ref` 由不认识的实现忽略）与末行残行都不该让读取失败
+    let mut text = fs::read_to_string(&path)?;
+    text.push_str(
+        "{\"t\":\"ref\",\"v\":1,\"span\":[0,1],\"into\":\"x\",\"mode\":\"summary\",\"summary\":\"…\"}\n",
+    );
+    text.push_str("{\"t\":\"msg\",\"seq\":0,\"m\":{\"role\":\"us");
+    fs::write(&path, text)?;
+
+    let mut reopened = store.open(&id)?;
+    assert!(reopened.load()?.is_empty());
+    let after = fs::read_to_string(&path)?;
+    assert!(
+        !after.contains("{\"t\":\"msg\""),
+        "末行残行必须被物理截掉，否则后续 append 全接在坏行后面: {after:?}"
+    );
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+/// §6.2：中间坏行是错误（后面的行不可信），末行坏行是崩溃残行（截断后继续）。
+#[tokio::test]
+async fn middle_corrupt_line_is_rejected_while_tail_residue_is_truncated()
+-> Result<(), Box<dyn Error>> {
+    const GOOD: &str = "{\"t\":\"msg\",\"seq\":0,\"m\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}\n";
+
+    // ── 中间坏行：报错并指出行号，不静默跳过
+    let store = FileSessionStore::at(tmp_root("corrupt-middle"));
+    let session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let path = session.path().to_path_buf();
+    let id = session.id().as_str().to_string();
+    drop(session);
+
+    let mut text = fs::read_to_string(&path)?;
+    text.push_str("{\"t\":\"msg\",\"seq\":0,\"m\":{\"role\":\"us\n");
+    text.push_str(GOOD);
+    fs::write(&path, text)?;
+
+    match store.open(&id) {
+        Err(ratom::Error::Config(msg)) => assert!(msg.contains("第 2 行"), "行号要指对: {msg}"),
+        Err(e) => panic!("中间坏行应报 Config，得到 {e}"),
+        Ok(_) => panic!("中间坏行必须报错，不许静默跳过"),
+    }
+    fs::remove_dir_all(store.root())?;
+
+    // ── 末行残行：截掉后正常返回，合法部分照常读回
+    let store = FileSessionStore::at(tmp_root("corrupt-tail"));
+    let session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let path = session.path().to_path_buf();
+    let id = session.id().as_str().to_string();
+    drop(session);
+
+    let mut text = fs::read_to_string(&path)?;
+    text.push_str(GOOD);
+    text.push_str("{\"t\":\"msg\",\"seq\":1,\"m\":{\"role\":\"us");
+    fs::write(&path, text)?;
+
+    let mut reopened = store.open(&id)?;
+    assert_eq!(reopened.load()?.len(), 1);
+    let after = fs::read_to_string(&path)?;
+    assert!(
+        after.ends_with("}\n") && !after.contains("\"seq\":1"),
+        "残行必须被物理截掉: {after:?}"
+    );
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+/// 截断只丢指向已删区间的派生记录：界内的 `ref` 与不认识的宿主记录都留着。
+#[tokio::test]
+async fn truncation_drops_stale_refs_and_keeps_the_rest() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("derived"));
+    let session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let path = session.path().to_path_buf();
+    drop(session);
+
+    let mut text = fs::read_to_string(&path)?;
+    text.push_str("{\"t\":\"msg\",\"seq\":0,\"m\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\"}]}}\n");
+    text.push_str("{\"t\":\"msg\",\"seq\":1,\"m\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"b\"}]}}\n");
+    text.push_str("{\"t\":\"ref\",\"span\":[0,1],\"into\":\"in-range\"}\n");
+    text.push_str("{\"t\":\"ref\",\"span\":[1,2],\"into\":\"stale\"}\n");
+    text.push_str("{\"t\":\"host_note\",\"x\":1}\n");
+    fs::write(&path, text)?;
+
+    let session = ratom::FileSession::open_at(path.clone())?;
+    session.truncate_files(1, 0)?;
+
+    let after = fs::read_to_string(&path)?;
+    assert!(after.contains("in-range"), "界内的 ref 必须保留: {after:?}");
+    assert!(
+        !after.contains("stale"),
+        "指向已删区间的 ref 必须丢掉: {after:?}"
+    );
+    assert!(
+        after.contains("host_note"),
+        "宿主扩展记录不由库删: {after:?}"
+    );
+    assert_eq!(after.lines().filter(|l| l.contains("\"msg\"")).count(), 1);
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+/// `rewind` 与 `fork` 的边界都不能落在半轮上：带未兑现工具的轮会被继续往前收。
+#[tokio::test]
+async fn rewind_boundary_skips_rounds_with_open_tool_calls() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("boundary"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+
+    // 造两轮：第一轮带一个工具调用（tools 非空），第二轮是终答
+    let tool_llm = Scripted::new(vec!["one"]).with_usage(Usage {
+        prompt_tokens: 1,
+        completion_tokens: 1,
+        total_tokens: 2,
+    });
+    session
+        .run(Agent::ask("问一").llm(tool_llm.clone()))
+        .await?;
+    session
+        .run(Agent::ask("问二").llm(tool_llm.clone()))
+        .await?;
+
+    // 手工把第一轮标成「发起过工具」：回收请求落在第二轮，必须继续往前收
+    let mut turns = session.turns().to_vec();
+    turns[0].tools = vec!["bash".into()];
+    let seq = session.state().seq();
+    let window = session.window();
+    let ledger = session.usages().clone();
+    session.state_mut().restore(seq, turns, window, ledger);
+    let r = session.rewind(1)?;
+    assert_eq!(r.effective, 0, "前一轮有未兑现调用，边界收到最前");
+    assert_eq!(session.load()?.len(), 0);
+
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+// ─────────────────────────── 委派兑现 ───────────────────────────
+
+/// 回放多段式回答（含工具调用段），用于「派活 → 子会话跑 → 带结果重起」。
+#[cfg(feature = "tools")]
+#[derive(Clone)]
+struct Planner {
+    replies: Arc<Vec<Vec<Chunk>>>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "tools")]
+impl Planner {
+    fn new(replies: Vec<Vec<Chunk>>) -> Self {
+        Self {
+            replies: Arc::new(replies),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[cfg(feature = "tools")]
+#[async_trait]
+impl Llm for Planner {
+    async fn stream(&self, _cx: &RunCx, _req: ChatRequest) -> Result<LlmStream, LlmError> {
+        let i = self.calls.fetch_add(1, Ordering::Relaxed);
+        let chunks = self
+            .replies
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| vec![Chunk::Content("done".into()), done("stop")]);
+        Ok(Box::pin(stream::iter(
+            chunks.into_iter().map(Ok::<_, LlmError>),
+        )))
+    }
+}
+
+#[cfg(feature = "tools")]
+fn done(reason: &str) -> Chunk {
+    Chunk::Done {
+        finish_reason: reason.to_string(),
+        usage: Some(Usage {
+            prompt_tokens: 10,
+            completion_tokens: 2,
+            total_tokens: 12,
+        }),
+    }
+}
+
+#[cfg(feature = "tools")]
+fn hand_off(call_id: &str, tasks: serde_json::Value) -> Vec<Chunk> {
+    vec![
+        Chunk::ToolCall(ToolCallDelta {
+            index: 0,
+            id: Some(call_id.to_string()),
+            name: Some("subagent".to_string()),
+            arguments: Some(json!({ "tasks": tasks }).to_string()),
+        }),
+        done("tool_calls"),
+    ]
+}
+
+#[cfg(feature = "tools")]
+#[tokio::test]
+async fn delegation_fulfilled_by_child_sessions_then_resumes() -> Result<(), Box<dyn Error>> {
+    use ratom::{ExternalRequest, Origin, Outcome, StopReason};
+    let store = FileSessionStore::at(tmp_root("delegation"));
+    let mut parent = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("lead".into()),
+        None,
+        None,
+    )?;
+
+    let lead = Planner::new(vec![
+        hand_off(
+            "call-1",
+            json!([
+                {"id": "a", "prompt": "查一下价格"},
+                {"id": "b", "prompt": "查一下库存"}
+            ]),
+        ),
+        vec![Chunk::Content("两件事都问清了".into()), done("stop")],
+    ]);
+    let out = parent
+        .run(
+            Agent::ask("分头去问")
+                .tool(ratom::SubagentTool::new())
+                .llm(lead.clone()),
+        )
+        .await?;
+
+    // 兑现的输入只有这张单据：任务清单与 call_id
+    let Outcome::Stopped {
+        reason: StopReason::Delegated,
+        request: Some(ExternalRequest::Delegate(req)),
+        ..
+    } = &out
+    else {
+        panic!("委派应停下来交单: {out:?}");
+    };
+    let fork_point = parent.state().seq();
+    assert_eq!(req.tasks.len(), 2);
+
+    // 宿主按任务起子会话，并行跑完。子会话归属只记子侧。
+    let mut answers = Vec::new();
+    for task in req.tasks.clone() {
+        let mut child = store.create(
+            Identity::Agent("lead".into()),
+            Identity::Agent("worker".into()),
+            None,
+            Some(Origin {
+                parent: parent.id().clone(),
+                from: fork_point,
+            }),
+        )?;
+        let worker = Scripted::new(vec!["价格 42", "库存 7"]);
+        let out = child
+            .run(Agent::ask(task.prompt.clone()).llm(worker))
+            .await?;
+        answers.push(format!(
+            "{}: {}",
+            task.id,
+            out.answer().unwrap_or("没答上来")
+        ));
+    }
+    assert_eq!(store.children(parent.id())?.len(), 2, "子会话可回扫出来");
+    for child_id in store.children(parent.id())? {
+        let child = store.open(child_id.as_str())?;
+        let origin = child.origin().expect("子会话记录来处");
+        assert_eq!(origin.parent, *parent.id());
+        assert_eq!(origin.from, fork_point);
+    }
+
+    // 写回一条汇总工具结果，带结果重起；起点就是会话现有前缀
+    parent.admit(&Message::tool(&req.tool_call_id, answers.join("；")))?;
+    let mut resume = Agent::resume(parent.load()?);
+    resume = resume.llm(lead.clone());
+    let final_out = parent.run(resume).await?;
+    assert_eq!(final_out.answer(), Some("两件事都问清了"));
+
+    // 落盘内容：委派轮的工具结果已补上，父线自洽
+    let text = fs::read_to_string(parent.path())?;
+    assert!(text.contains("价格 42"), "汇总结果进了消息线: {text}");
+    assert_eq!(store.open(parent.id().as_str())?.turns().len(), 2);
+
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+/// 视图只认最后一条 `base`：前面的游标记录不生效。
+#[tokio::test]
+async fn last_base_wins() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("last-base"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let llm = Scripted::new(vec!["一", "二"]);
+    session.run(Agent::ask("问一").llm(llm.clone())).await?;
+    session.run(Agent::ask("问二").llm(llm.clone())).await?;
+    let path = session.path().to_path_buf();
+
+    let mut text = fs::read_to_string(&path)?;
+    text.push_str("{\"t\":\"base\",\"v\":1,\"at\":1,\"seq\":2,\"brief\":\"旧的\"}\n");
+    text.push_str("{\"t\":\"base\",\"v\":1,\"at\":2,\"seq\":4,\"brief\":\"新的\"}\n");
+    fs::write(&path, text)?;
+
+    let reopened = store.open(session.id().as_str())?;
+    assert_eq!(reopened.window().base, 4);
+    assert_eq!(reopened.window().brief.as_deref(), Some("新的"));
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+/// 回收跨过压缩点时视图回到全量；`spent` 不减，`last_prompt_tokens` 归零。
+#[tokio::test]
+async fn rewind_before_base_restores_full_view() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("rewind-base"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let llm = Scripted::new(vec!["一", "二", "三"]).with_usage(Usage {
+        prompt_tokens: 50,
+        completion_tokens: 5,
+        total_tokens: 55,
+    });
+    for q in ["问一", "问二", "问三"] {
+        session.run(Agent::ask(q).llm(llm.clone())).await?;
+    }
+    let spent_before = session.usages().spent.total_tokens;
+    assert!(session.usages().last_prompt_tokens.is_some());
+
+    // 把游标推到第 2 条消息之后，再回收第 1 轮 —— 落点早于游标
+    session.state_mut().set_window(4, Some(Arc::from("早前")));
+    session.persist_window()?;
+    let r = session.rewind(1)?;
+    assert_eq!(r.effective, 1);
+    assert_eq!(session.window().base, 2, "游标收到截断点上");
+    assert_eq!(session.usages().spent.total_tokens, spent_before, "钱不退");
+    assert!(session.usages().last_prompt_tokens.is_none(), "旧观测作废");
+
+    // 磁盘上也一样
+    let reopened = store.open(session.id().as_str())?;
+    assert_eq!(reopened.window().base, 2);
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+/// 端点不返回 usage：账本不假装知道，消息行仍不带用量键。
+#[tokio::test]
+async fn missing_usage_degrades_without_lying() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("no-usage"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let llm = Scripted::new(vec!["答"]);
+    session.run(Agent::ask("问").llm(llm)).await?;
+
+    assert!(session.usages().last_prompt_tokens.is_none());
+    assert_eq!(session.usages().spent.total_tokens, 0);
+    assert_eq!(session.turns().len(), 1);
+    assert!(session.turns()[0].usage.is_none());
+    let text = fs::read_to_string(session.path())?;
+    assert!(!text.contains("\"usage\""), "msg 行不带用量: {text}");
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+/// 用量旁路不是会话：`*.usage.jsonl` 不得出现在列举与「最近一条」里。
+#[tokio::test]
+async fn usage_sidecar_is_not_a_session() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("sidecar"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let llm = Scripted::new(vec!["答"]).with_usage(Usage {
+        prompt_tokens: 1,
+        completion_tokens: 1,
+        total_tokens: 2,
+    });
+    session.run(Agent::ask("问").llm(llm)).await?;
+
+    let sidecar = session.path().with_extension("usage.jsonl");
+    assert!(sidecar.exists(), "旁路应已随轮次写出");
+    assert_eq!(store.list()?, vec![session.id().clone()], "只认真会话");
+    assert_eq!(store.latest()?, Some(session.id().clone()));
+
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+/// 档案目录与工作区是两个参数：`workspace` 不是档案目录。
+#[tokio::test]
+async fn workspace_is_not_the_archive_dir() -> Result<(), Box<dyn Error>> {
+    let root = tmp_root("workspace");
+    let store = FileSessionStore::at(&root);
+    let ws = PathBuf::from("/tmp/some-project");
+    let session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        Some(ws.clone()),
+        None,
+    )?;
+
+    assert_eq!(session.workspace(), Some(ws.as_path()));
+    assert_ne!(session.workspace(), Some(root.as_path()));
+    let reopened = store.open(session.id().as_str())?;
+    assert_eq!(
+        reopened.workspace(),
+        Some(ws.as_path()),
+        "工作区从 open 记录回来"
+    );
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+/// 从任意路径打开一个还不存在的文件：首次落盘先补 `open` 首行，而不是直接写 `msg`。
+#[tokio::test]
+async fn open_at_missing_file_writes_open_record_first() -> Result<(), Box<dyn Error>> {
+    let root = tmp_root("lazy-open");
+    let path = root.join("manual.jsonl");
+    let mut session = ratom::FileSession::open_at(path.clone())?;
+
+    let llm = Scripted::new(vec!["答"]);
+    session.run(Agent::ask("问").llm(llm)).await?;
+
+    let text = fs::read_to_string(&path)?;
+    let first = text.lines().next().unwrap_or_default();
+    assert!(first.contains("\"t\":\"open\""), "首行必须是 open: {first}");
+    assert!(
+        first.contains("\"responder\""),
+        "身份要写在 open 里: {first}"
+    );
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}

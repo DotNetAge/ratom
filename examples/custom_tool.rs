@@ -5,8 +5,8 @@
 
 use async_trait::async_trait;
 use ratom::{
-    ExternalRequest,
-    Agent, BoxError, ExternalInputRequest, Lang, Message, Outcome, RunCx, Tool, ToolResult,
+    Agent, BoxError, ExternalInputRequest, ExternalRequest, Lang, Message, Outcome, RunCx, Tool,
+    ToolResult,
 };
 use serde_json::{Value, json};
 

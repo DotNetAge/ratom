@@ -46,6 +46,8 @@ pub mod mcp;
 pub mod message;
 pub mod runtime;
 pub mod session;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod session_fs;
 pub mod skill;
 pub mod tool;
 pub mod tools;
@@ -61,7 +63,9 @@ pub use context::{Cancel, Extensions, RunCx};
 pub use error::{BoxError, Error, Failure, LlmError};
 pub use event::{Event, StopReason};
 pub use hook::{AbortReason, AfterLlm, BeforeLlm, HookResult, LoopHook};
-pub use input::{DelegateRequest, DelegatedTask, ExternalInputRequest, ExternalReply, ExternalRequest};
+pub use input::{
+    DelegateRequest, DelegatedTask, ExternalInputRequest, ExternalReply, ExternalRequest,
+};
 pub use lang::Lang;
 #[cfg(feature = "openai")]
 pub use llm::OpenAi;
@@ -75,9 +79,11 @@ pub use runtime::{Registry, RunHandle, Status};
 pub use runtime::{RunId, new_run_id};
 pub use session::{
     CommitTracker, ContextPolicy, DEFAULT_CONTEXT_LIMIT, DEFAULT_PRESSURE_AT, Identity,
-    MemorySession, Prefix, Pressure, Rewind, Segment, Session, SessionFuture, SessionId,
+    MemorySession, Origin, Prefix, Pressure, Rewind, Segment, Session, SessionFuture, SessionId,
     SessionState, Slide, Turn, TurnStart, UsageLedger, WindowState,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use session_fs::{FileSession, FileSessionStore};
 #[cfg(not(target_arch = "wasm32"))]
 pub use skill::fs::FsSkillRegistry;
 pub use skill::{
@@ -89,4 +95,6 @@ pub use tool::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use tools::Bash;
+#[cfg(all(feature = "tools", not(target_arch = "wasm32")))]
+pub use tools::SubagentTool;
 pub use transport::{ByteStream, Transport};

@@ -760,7 +760,7 @@ async fn exec_loop(
                                     messages,
                                     usage,
                                     cx,
-                                ))
+                                ));
                             }
                             Applied::Escalated(req) => {
                                 return Ok(finish_external(
@@ -769,7 +769,7 @@ async fn exec_loop(
                                     messages,
                                     usage,
                                     cx,
-                                ))
+                                ));
                             }
                             Applied::Continue => {}
                         }
@@ -822,7 +822,7 @@ async fn exec_loop(
                                 messages,
                                 usage,
                                 cx,
-                            ))
+                            ));
                         }
                         Applied::Escalated(req) => {
                             return Ok(finish_external(
@@ -831,7 +831,7 @@ async fn exec_loop(
                                 messages,
                                 usage,
                                 cx,
-                            ))
+                            ));
                         }
                         Applied::Continue => {}
                     }

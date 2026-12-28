@@ -1,35 +1,32 @@
-//! 会话持久化契约：`Session` 落盘、重放恢复、去重与 reasoning 剥离。
+//! 会话持久化契约：跨运行的增量落盘、system 不入会话、reasoning 剥离。
 //!
-//! 不依赖真实端点：用脚本化 `Llm` 驱动两轮会话，断言 JSONL 文件的内容。
-//! 落盘走的是 [`Session::append`]，因此文件内容 === 已提交轮次，一个不多一个不少。
+//! 用脚本化 `Llm` 驱动同一个文件会话两次，断言磁盘上只有「已提交轮次」的增量。
 
 use std::error::Error;
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use futures::stream;
 use ratom::{
-    Agent, ChatRequest, Chunk, Error as RatomError, Identity, Llm, LlmError, LlmStream, Message,
-    Role, RunCx, Session, SessionId,
+    Agent, ChatRequest, Chunk, FileSessionStore, Identity, Llm, LlmError, LlmStream, Message,
+    RunCx, Session,
 };
 
 /// 按调用顺序返回预设回答，每次都带一段思考内容用于验证剥离。
 struct Scripted {
-    replies: Vec<&'static str>,
+    reply: &'static str,
     calls: AtomicUsize,
 }
 
 #[async_trait]
 impl Llm for Scripted {
     async fn stream(&self, _cx: &RunCx, _req: ChatRequest) -> Result<LlmStream, LlmError> {
-        let i = self.calls.fetch_add(1, Ordering::Relaxed);
-        let text = self.replies.get(i).copied().unwrap_or("done");
+        let first = self.calls.fetch_add(1, Ordering::Relaxed) == 0;
         let chunks = vec![
             Chunk::Thinking("内部推理".into()),
-            Chunk::Content(text.into()),
+            Chunk::Content(if first { self.reply } else { "done" }.into()),
             Chunk::Done {
                 finish_reason: "stop".into(),
                 usage: None,
@@ -41,103 +38,21 @@ impl Llm for Scripted {
     }
 }
 
-/// 文件会话：`append` 追一行 JSON，`load` 读回全部。
-struct FileSession {
-    id: SessionId,
-    dir: PathBuf,
-    sponsor: Identity,
-    responder: Identity,
-    messages: Vec<Message>,
-    path: PathBuf,
-    state: ratom::SessionState,
-}
-
-impl FileSession {
-    fn open(path: &Path) -> Result<Self, Box<dyn Error>> {
-        Ok(Self {
-            id: SessionId::from_string("file-session"),
-            dir: std::env::current_dir()?,
-            sponsor: Identity::Human("user".into()),
-            responder: Identity::Agent("ratom".into()),
-            messages: load(path)?,
-            state: ratom::SessionState::default(),
-            path: path.to_path_buf(),
-        })
-    }
-}
-
-impl Session for FileSession {
-    fn id(&self) -> &SessionId {
-        &self.id
-    }
-
-    fn workspace(&self) -> Option<&Path> {
-        Some(&self.dir)
-    }
-
-    fn state(&self) -> &ratom::SessionState {
-        &self.state
-    }
-
-    fn state_mut(&mut self) -> &mut ratom::SessionState {
-        &mut self.state
-    }
-
-    fn sponsor(&self) -> &Identity {
-        &self.sponsor
-    }
-
-    fn responder(&self) -> &Identity {
-        &self.responder
-    }
-
-    fn append(&mut self, msg: &Message) -> Result<(), RatomError> {
-        let mut stored = msg.clone();
-        stored.reasoning = None;
-        let line = serde_json::to_string(&stored)
-            .map_err(|e| RatomError::State(format!("序列化消息失败: {e}")))?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| RatomError::State(format!("打开会话文件失败: {e}")))?;
-        writeln!(file, "{line}").map_err(|e| RatomError::State(format!("写入会话失败: {e}")))?;
-        file.flush()
-            .map_err(|e| RatomError::State(format!("刷新会话失败: {e}")))?;
-        self.messages.push(stored);
-        Ok(())
-    }
-
-    fn load(&mut self) -> Result<Vec<Message>, RatomError> {
-        Ok(self.messages.clone())
-    }
-}
-
-fn load(path: &Path) -> Result<Vec<Message>, Box<dyn Error>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for line in BufReader::new(fs::File::open(path)?).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        out.push(serde_json::from_str(&line)?);
-    }
-    Ok(out)
-}
-
-/// 与 `examples/session.rs` 相同的宿主逻辑：文件会话 + 有 system 时不再注 system。
-async fn run_once(path: &Path, question: &str, reply: &'static str) -> Result<(), Box<dyn Error>> {
-    let mut session = FileSession::open(path)?;
+/// 宿主逻辑：打开同一个会话，已有 system 时不再注。
+async fn run_once(
+    store: &FileSessionStore,
+    id: &str,
+    question: &str,
+    reply: &'static str,
+) -> Result<(), Box<dyn Error>> {
+    let mut session = store.open(id)?;
     let has_system = session
         .load()?
         .first()
-        .is_some_and(|m| matches!(m.role, Role::System));
+        .is_some_and(|m| matches!(m.role, ratom::Role::System));
 
     let mut agent = Agent::ask(question).llm(Scripted {
-        replies: vec![reply],
+        reply,
         calls: AtomicUsize::new(0),
     });
     if !has_system {
@@ -147,27 +62,38 @@ async fn run_once(path: &Path, question: &str, reply: &'static str) -> Result<()
     Ok(())
 }
 
+fn tmp_root() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ratom-persist-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
 #[tokio::test]
 async fn session_appends_only_new_messages_across_runs() -> Result<(), Box<dyn Error>> {
-    let path = std::env::temp_dir().join(format!("ratom-session-{}.jsonl", std::process::id()));
-    let _ = fs::remove_file(&path);
+    let root = tmp_root();
+    let store = FileSessionStore::at(&root);
+    let id = store
+        .create(
+            Identity::Human("user".into()),
+            Identity::Agent("ratom".into()),
+            None,
+            None,
+        )?
+        .id()
+        .as_str()
+        .to_string();
 
     // ── 第一次运行：system 不入会话，落盘的是首问 + 回答 ──
-    run_once(&path, "第一问", "first").await?;
-    let first = load(&path)?;
+    run_once(&store, &id, "第一问", "first").await?;
+    let mut session = store.open(&id)?;
+    let first = session.load()?;
     assert_eq!(first.len(), 2, "首轮应落盘 2 条: {first:?}");
-    assert_eq!(first[0].role, Role::User);
     assert_eq!(first[0].text(), "第一问");
     assert_eq!(first[1].text(), "first");
-    assert!(
-        first[1].reasoning.is_none(),
-        "落盘必须剥离 reasoning: {:?}",
-        first[1].reasoning
-    );
 
     // ── 第二次运行：历史不得重复，只追加新问题与新回答 ──
-    run_once(&path, "第二问", "second").await?;
-    let second = load(&path)?;
+    run_once(&store, &id, "第二问", "second").await?;
+    let second = store.open(&id)?.load()?;
     assert_eq!(
         second.len(),
         4,
@@ -175,21 +101,16 @@ async fn session_appends_only_new_messages_across_runs() -> Result<(), Box<dyn E
         second.len(),
         second.iter().map(Message::text).collect::<Vec<_>>()
     );
-    assert_eq!(
-        second.iter().filter(|m| m.role == Role::System).count(),
-        0,
-        "system 由宿主每轮重建，不得入会话"
-    );
     assert_eq!(second[2].text(), "第二问");
     assert_eq!(second[3].text(), "second");
 
     // 文件里不得出现 reasoning 字段名
-    let raw = fs::read_to_string(&path)?;
+    let raw = fs::read_to_string(root.join(format!("{id}.jsonl")))?;
     assert!(
         !raw.contains("reasoning"),
         "落盘文件不应含 reasoning: {raw}"
     );
 
-    fs::remove_file(&path)?;
+    fs::remove_dir_all(&root)?;
     Ok(())
 }

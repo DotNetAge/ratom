@@ -1,32 +1,33 @@
 ---
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Contents
 
 - 1. Where Tools Sit in the Loop [L33-L45]
 - 2. Minimal Tool Template [L46-L113]
   - 2.1 The Five Methods [L100-L113]
-- 3. Return Value: One Type, Three Ingredients [L114-L178]
+- 3. Return Value: One Type, Three Ingredients [L114-L199]
   - 3.1 `ToolResult { text, images }` [L118-L125]
   - 3.2 `request: Some(ExternalInputRequest)` — Asking a Human to Answer [L126-L148]
-  - 3.3 `Err(BoxError)` [L149-L178]
-- 4. Parameter Parsing [L179-L204]
-- 5. Reading the Runtime Context `RunCx` [L205-L288]
-- 6. Cancellation and Timeout [L289-L307]
-- 7. Registration and Executors [L308-L387]
-  - 7.1 `.tool(...)` and the Built-in `Toolbox` [L310-L338]
-  - 7.2 Custom `ToolExecutor` [L339-L387]
-- 8. Built-in `Bash` Tool [L388-L418]
-- 9. Reference Tool Set (the `tools` Feature) [L419-L447]
-- 10. Authoring Recommendations [L448-L460]
-- 11. Testing Tools [L461-L490]
-- 12. Common Pitfalls [L491-L504]
-- 13. Complete Runnable Program (Stop → Supply Reply → Restart) [L505-L624]
+  - 3.2b `request: Some(DelegateRequest)` — Handing the Work Off [L149-L169]
+  - 3.3 `Err(BoxError)` [L170-L199]
+- 4. Parameter Parsing [L200-L225]
+- 5. Reading the Runtime Context `RunCx` [L226-L309]
+- 6. Cancellation and Timeout [L310-L328]
+- 7. Registration and Executors [L329-L408]
+  - 7.1 `.tool(...)` and the Built-in `Toolbox` [L331-L359]
+  - 7.2 Custom `ToolExecutor` [L360-L408]
+- 8. Built-in `Bash` Tool [L409-L439]
+- 9. Reference Tool Set (the `tools` Feature) [L440-L468]
+- 10. Authoring Recommendations [L469-L481]
+- 11. Testing Tools [L482-L511]
+- 12. Common Pitfalls [L512-L525]
+- 13. Complete Runnable Program (Stop → Supply Reply → Restart) [L526-L644]
 # Tool Development Guide
 
 Explains how to write custom tools for `ratom`: the `Tool` protocol, the three ingredients of the return value, parameter validation, context access, cancellation, authorization requests, `Toolbox` and custom `ToolExecutor`, plus a complete runnable program.
 
-> Scope: `Tool::execute -> Result<ToolResult, BoxError>`, the kernel's image channel / result fallback / read-only concurrency, `bash`'s `justification` and `prefix_rule`, the three-part receipts from `tools::error`, and full-level parameter normalization in `tools::args`. The `tools` feature provides six file tools, `Toolkit` and `task_write` / `task_list` / `ask_user`; `skill` (kernel `src/skill.rs`) on native discovers `.agents/skills` → `~/.agents/skills` by default, and injecting a `SkillRegistry` from the host overrides that; `mcp` only parses the `.agents/mcp.json` → `~/.agents/mcp.json` manifest, and the client runtime belongs to the ecosystem package. Dispatching and multi-Agent orchestration are not part of this library (`DESIGN.md` §9).
+> Scope: `Tool::execute -> Result<ToolResult, BoxError>`, the kernel's image channel / result fallback / read-only concurrency, `bash`'s `justification` and `prefix_rule`, the three-part receipts from `tools::error`, and full-level parameter normalization in `tools::args`. The `tools` feature provides six file tools, `Toolkit` and `task_write` / `task_list` / `ask_user` / `subagent` (the last one ships in no preset); `skill` (kernel `src/skill.rs`) on native discovers `.agents/skills` → `~/.agents/skills` by default, and injecting a `SkillRegistry` from the host overrides that; `mcp` only parses the `.agents/mcp.json` → `~/.agents/mcp.json` manifest, and the client runtime belongs to the ecosystem package. Dispatching and multi-Agent orchestration are not part of this library (`DESIGN.md` §9).
 
 Related documents (all inside the ratom repository): `docs/USAGE.md` (library usage), `docs/HOOK_GUIDE.md` (hooks), `docs/DESIGN.md` (design), `docs/DESIGN-TOOLS.md` (reference tool set).
 
@@ -145,6 +146,27 @@ async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError
 - How the host supplies the reply: append `Message::tool(&req.tool_call_id, reply.as_tool_text())` to a copy of `out.messages()`, then restart with `Agent::resume(history)`. For the complete flow see Section 13 of this guide and Section 8 of the `ratom-usage` skill.
 
 The request is meant for tools where "a human must decide whether to allow it"; do not use `std::thread::sleep` or polling to wait for external input, because that occupies the loop and cannot be cancelled.
+
+### 3.2b `request: Some(DelegateRequest)` — Handing the Work Off
+
+The same channel carries a second kind of slip: the tool runs no `Agent` of its own, it only reports what should be done, and the run ends so the host can schedule it:
+
+```rust
+use ratom::{DelegateRequest, DelegatedTask};
+
+Ok(ToolResult::delegate(DelegateRequest::new(vec![DelegatedTask {
+    id: "a".into(),
+    prompt: "Check the current price".into(),   // must stand alone: the child session sees none of this context
+    preset: None,                                // a suggestion; the host may ignore it
+    budget: None,
+}])))
+```
+
+- The run stops as `Outcome::Stopped { reason: Delegated, request: Some(ExternalRequest::Delegate(req)), .. }`; the kernel fills in `req.tool_call_id`.
+- The round is committed as usual (`tool_use` must be honoured): the other calls in the batch get placeholder results, and the delegated one is left empty for the host to fill with the real answer.
+- The host fulfils it by starting child sessions over `req.tasks` (parallel is fine), then writing back with `session.admit(&Message::tool(&req.tool_call_id, summary))` and resuming via `session.run(Agent::resume(session.load()?))`.
+- One call may carry several tasks; the kernel stops at the first slip, so continuing after the results must go through the write-back-and-restart path above — do not call the tool again in the same batch.
+- The built-in `subagent` tool (the `tools` feature) is the minimal implementation of this path, and it deliberately ships in no preset: a host that does not handle `Stop(Delegated)` would take its own delegation as an unexpected abort.
 
 ### 3.3 `Err(BoxError)`
 

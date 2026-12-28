@@ -91,7 +91,7 @@ Eight runnable examples in [`examples/`](examples/), each mapped to a guide:
 cargo run --example usage_guide          # full API tour
 cargo run --example stream -- "hello"    # print every event
 cargo run --example custom_tool          # tool + authorization + resume
-cargo run --example session -- /tmp/chat.jsonl "hi"   # persist a conversation
+cargo run --example session -- "hi"      # persist a conversation
 ```
 
 ## Kernel and ecosystem
@@ -102,15 +102,15 @@ Everything around the loop is where designs diverge. The same agent can persist 
 
 So the kernel prescribes no implementation for these modules and only guarantees that each position accepts a whole replacement:
 
-- Session persistence: files, databases, remote, encrypted — each with its own trade-offs
+- Session persistence: the crate ships the in-memory and file (JSONL) implementations plus the `Session` protocol; databases, remote stores and encryption are yours to add, each with its own trade-offs
 - Context management: compaction depends on the shape of your history and your cost model
 - Model access: wire protocols and extension keys keep diverging between providers
 - Tool and skill sources: static registration, dynamic registration and remote proxies are three different shapes
 - Run management: orchestration semantics belong to the business, not to the loop
 
-Independent packages or your own code fill these positions. The kernel embeds no orchestration, no storage, no sandbox, so there are no decisions hidden from you either.
+Independent packages or your own code fill these positions. The kernel embeds no orchestration and no sandbox, and the only storage decision it takes is the one it had to: a `Session` protocol with its in-memory and file implementations. Those four exceptions (the session protocol, read-only batch concurrency, transient-fault retry and the delegate slip) are documented in `docs/DESIGN.md` and `AGENTS.md`; nothing else is decided for you.
 
-Libraries on the same track differ in temperament, and picking the wrong direction means fighting it forever. rig-core describes itself as opinionated: provider abstractions and vector retrieval live in the crate, derive macros come on by default, roughly 108k lines of Rust in the crate, and that release requires Rust 1.97.1 (all figures from public crates.io metadata for 0.47.2). ratom is the opposite: 19k lines under `src/`, MSRV pinned at 1.88, one OpenAI-compatible SSE and one ReAct loop by default. If you want providers, retrieval and orchestration abstracted for you, take the former. If you want those positions left open for you to fill, and the whole thing to fit inside a host process or a browser, take ratom.
+Libraries on the same track differ in temperament, and picking the wrong direction means fighting it forever. rig-core describes itself as opinionated: provider abstractions and vector retrieval live in the crate, derive macros come on by default, roughly 108k lines of Rust in the crate, and that release requires Rust 1.97.1 (all figures from public crates.io metadata for 0.47.2). ratom is the opposite: 22k lines under `src/`, MSRV pinned at 1.88, one OpenAI-compatible SSE and one ReAct loop by default. If you want providers, retrieval and orchestration abstracted for you, take the former. If you want those positions left open for you to fill, and the whole thing to fit inside a host process or a browser, take ratom.
 
 ## Skills
 
@@ -132,7 +132,7 @@ End-to-end latency belongs to the model. The kernel's job is to add none of its 
 |---|---|
 | Release binary | 4.9 MB |
 | Direct dependencies | 6 |
-| Source | 19k lines of Rust |
+| Source | 22k lines of Rust |
 | Background process | none |
 | Bound async runtime | none (tokio types never appear in the public API) |
 
@@ -200,7 +200,7 @@ Every release ships `ratom-<version>-<target>.tar.gz` and `.deb` for `aarch64` a
 
 ## Testing
 
-`cargo test` runs 196 library tests with no network access; `--features tools` raises the library count to 285. Live-endpoint tests are opt-in via `RATOM_BASE_URL`.
+`cargo test` runs 191 library tests with no network access; `--all-features` raises the library count to 282. Live-endpoint tests are opt-in via `RATOM_BASE_URL`.
 
 ## Status
 

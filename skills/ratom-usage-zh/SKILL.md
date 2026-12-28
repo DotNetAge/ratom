@@ -135,21 +135,21 @@ impl Llm for FixedLlm {
 
 ### 6. 事件
 
-`.on_event(f)` 只保留一个回调，重复调用会覆盖；回调同步执行，不要阻塞。13 种事件：
+`.on_event(f)` 只保留一个回调，重复调用会覆盖；回调同步执行，不要阻塞。14 种事件：
 
-`thinking_delta`、`content_delta`、`tool_use_delta`、`thinking_done`、`token_usage`、`loop_end`、`tool_exec_start`、`tool_exec_end`、`message_appended`、`needs_input`、`final_answer`、`stop`、`complete`。事件只做本次事务的动态流：起始历史不广播，没有全量快照事件。
+`thinking_delta`、`content_delta`、`tool_use_delta`、`thinking_done`、`token_usage`、`loop_end`、`tool_exec_start`、`tool_exec_end`、`message_appended`、`needs_input`、`delegated`、`final_answer`、`stop`、`complete`。事件只做本次事务的动态流：起始历史不广播，没有全量快照事件。
 
 正常轮次顺序：流式增量 → `thinking_done` → `token_usage` → `message_appended`（assistant）→ `stop(tool_loop)` → 每个工具 `tool_exec_start`/`tool_exec_end`/`message_appended` → `loop_end`。连续只读工具可并发执行，但上述事件仍按原始调用顺序发出；工具返回图片时在最后一条 `message_appended(tool)` 之后追加一条 user 图片消息的 `message_appended`。最终轮：流式增量 → `thinking_done` → `token_usage` → `message_appended`（assistant）→ `final_answer` → `complete` → `stop(finished)`。
 
 ### 6.1 会话持久化
 
-- 落盘实现 `Session`（`append` / `get`）；`message_appended` 只是通知，不得当作提交信号，也不得用 `on_event` 做持久化。
+- 落盘实现 `Session`（`append` / `load`；要存用量再覆写 `record_turn`）；`message_appended` 只是通知，不得当作提交信号，也不得用 `on_event` 做持久化。
 - 恢复：`session.run(agent)` 直接接着会话跑；一次性场景可用 `.history(loaded)`。历史首条是 `system` 时不要再 `.system(...)`，否则上下文出现两条 system。
 - 落盘清空 `reasoning`（或全局设 `.echo_reasoning(false)`），否则严格端点拒绝回传的 `reasoning_content`。
 - `Err` 返回的是 `Failure`，上下文在 `Failure::messages()`；与 `complete` 事件同一份快照。
-- `system` 不入会话（每轮由宿主重建），会话里只有 user / assistant / tool。完整 `FileSession` 实现见 `references/usage-guide.md` 19.2。
+- `system` 不入会话（每轮由宿主重建），会话里只有 user / assistant / tool。落盘直接用库内 `FileSession`，最短用法见 `references/usage-guide.md` 19.2。
 
-问人路径：`stop(tool_loop)` → `tool_exec_start` → `needs_input` → `complete` → `stop(needs_input)`；不发 `tool_exec_end` 与 `loop_end`。错误/中止/轮数耗尽：`complete` → `abort` 钩子（LIFO，无事件）→ `stop(error|max_iterations|finished)`。
+问人路径：`stop(tool_loop)` → `tool_exec_start` → `needs_input` → `complete` → `stop(needs_input)`；委派同形，把 `needs_input` 换成 `delegated`、终局换成 `stop(delegated)`。两条都不发 `tool_exec_end` 与 `loop_end`。错误/中止/轮数耗尽：`complete` → `abort` 钩子（LIFO，无事件）→ `stop(error|max_iterations|finished)`。
 
 ### 7. 终局与错误
 
@@ -157,6 +157,7 @@ impl Llm for FixedLlm {
 |---|---|---|
 | `Outcome::Answer` | 无工具调用，产出最终文本 | `Finished` |
 | `Outcome::Stopped{reason: NeedsInput}` | 工具返回 `ToolResult::needs_input` | `NeedsInput` |
+| `Outcome::Stopped{reason: Delegated}` | 工具返回 `ToolResult::delegate` | `Delegated` |
 | `Outcome::Stopped{reason: HookAbort}` | 钩子返回 `HookResult::Abort` | `HookAbort` |
 
 辅助方法：`answer()`、`messages()`、`usage()`、`run_id()`、`stop()`、`request()`、`detail()`。`Error` 变体：`MaxIterations`、`Cancelled`、`HookFailed(String)`、`Llm(LlmError)`、`Config(String)`、`State(String)`。
@@ -220,7 +221,7 @@ registry.unregister("run-1");
 
 ### 11. 多 Agent：只用 Registry
 
-内核没有「子代理」，也没有 `subagent` / `collect_results` 工具。并行跑多个实例只要三件事：
+内核不执行子代理：`subagent`（`tools` feature）只把 `DelegateRequest` 上交宿主，调度与 join 归宿主；也没有 `collect_results`。并行跑多个实例只要三件事：
 
 ```rust
 let reg = Registry::new();
@@ -237,6 +238,8 @@ tokio::spawn(async move {
 for h in reg.list() { println!("{} {:?}", h.id(), h.status()); }
 ```
 
+- 子会话要记来处：`SessionState::set_origin(Origin { parent, from })`，父侧不存子列表，需要时回扫 `origin()` 重建。
+- 兑现委派：按 `req.tasks` 起子会话跑完，用 `session.admit(&Message::tool(&req.tool_call_id, 汇总))` 写回，再 `Agent::resume(session.load()?)` 续跑同一会话。
 - 每个实例配自己的 `Session`；`Registry` 只回答「有哪些实例在跑、状态如何、能不能取消」。终态由内核自己结算，宿主不替它结算（`Registry::complete/fail` 只对 `Pending` 生效）。
 - 树状派发、职责驱动编排都由应用层自己实现（一个 `Tool` + 自己的句柄表）。见 `docs/DESIGN.md` §九。
 

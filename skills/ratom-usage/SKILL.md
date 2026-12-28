@@ -136,21 +136,21 @@ The kernel only takes the streaming path; a custom `Llm` must yield `Chunk::Done
 
 ### 6. Events
 
-`.on_event(f)` keeps a single callback; calling it repeatedly overrides the previous one; the callback runs synchronously, do not block. 13 kinds of events:
+`.on_event(f)` keeps a single callback; calling it repeatedly overrides the previous one; the callback runs synchronously, do not block. 14 kinds of events:
 
-`thinking_delta`, `content_delta`, `tool_use_delta`, `thinking_done`, `token_usage`, `loop_end`, `tool_exec_start`, `tool_exec_end`, `message_appended`, `needs_input`, `final_answer`, `stop`, `complete`. Events carry only the dynamic stream of the current transaction: the starting history is not broadcast, and there is no full-snapshot event.
+`thinking_delta`, `content_delta`, `tool_use_delta`, `thinking_done`, `token_usage`, `loop_end`, `tool_exec_start`, `tool_exec_end`, `message_appended`, `needs_input`, `delegated`, `final_answer`, `stop`, `complete`. Events carry only the dynamic stream of the current transaction: the starting history is not broadcast, and there is no full-snapshot event.
 
 Normal turn order: streaming deltas → `thinking_done` → `token_usage` → `message_appended` (assistant) → `stop(tool_loop)` → for each tool `tool_exec_start`/`tool_exec_end`/`message_appended` → `loop_end`. Consecutive read-only tools may run concurrently, but the events above are still emitted in the original call order; when a tool returns images, a `message_appended` for a user image message is appended after the last `message_appended(tool)`. Final turn: streaming deltas → `thinking_done` → `token_usage` → `message_appended` (assistant) → `final_answer` → `complete` → `stop(finished)`.
 
 ### 6.1 Session persistence
 
-- Persistence implements `Session` (`append` / `get`); `message_appended` is only a notification and must not be treated as a commit signal, nor may `on_event` be used for persistence.
+- Persistence implements `Session` (`append` / `load`; override `record_turn` to persist usage); `message_appended` is only a notification and must not be treated as a commit signal, nor may `on_event` be used for persistence.
 - Resuming: `session.run(agent)` continues directly on the session; one-off cases can use `.history(loaded)`. When the first history entry is `system`, do not call `.system(...)` again, otherwise the context ends up with two system messages.
 - Strip `reasoning` when persisting (or set `.echo_reasoning(false)` globally), otherwise strict endpoints reject the echoed `reasoning_content`.
 - The `Err` value is a `Failure`, whose context is in `Failure::messages()`; the same snapshot as the `complete` event.
-- `system` never enters the session (rebuilt by the host each turn); the session holds only user / assistant / tool. For a complete `FileSession` implementation see `references/usage-guide.md` 19.2.
+- `system` never enters the session (rebuilt by the host each turn); the session holds only user / assistant / tool. To persist, use the shipped `FileSession`; shortest usage is in `references/usage-guide.md` 19.2.
 
-Ask-a-human path: `stop(tool_loop)` → `tool_exec_start` → `needs_input` → `complete` → `stop(needs_input)`; no `tool_exec_end` and no `loop_end` are emitted. Error/abort/iteration exhaustion: `complete` → `abort` hook (LIFO, no events) → `stop(error|max_iterations|finished)`.
+Ask-a-human path: `stop(tool_loop)` → `tool_exec_start` → `needs_input` → `complete` → `stop(needs_input)`. Delegation has the same shape with `delegated` and `stop(delegated)` in place of `needs_input`. Neither emits `tool_exec_end` or `loop_end`. Error/abort/iteration exhaustion: `complete` → `abort` hook (LIFO, no events) → `stop(error|max_iterations|finished)`.
 
 ### 7. Outcomes and errors
 
@@ -158,6 +158,7 @@ Ask-a-human path: `stop(tool_loop)` → `tool_exec_start` → `needs_input` → 
 |---|---|---|
 | `Outcome::Answer` | No tool calls, produced final text | `Finished` |
 | `Outcome::Stopped{reason: NeedsInput}` | A tool returned `ToolResult::needs_input` | `NeedsInput` |
+| `Outcome::Stopped{reason: Delegated}` | A tool returned `ToolResult::delegate` | `Delegated` |
 | `Outcome::Stopped{reason: HookAbort}` | A hook returned `HookResult::Abort` | `HookAbort` |
 
 Helper methods: `answer()`, `messages()`, `usage()`, `run_id()`, `stop()`, `request()`, `detail()`. `Error` variants: `MaxIterations`, `Cancelled`, `HookFailed(String)`, `Llm(LlmError)`, `Config(String)`, `State(String)`.
@@ -238,6 +239,8 @@ tokio::spawn(async move {
 for h in reg.list() { println!("{} {:?}", h.id(), h.status()); }
 ```
 
+- Record where a child session came from: `SessionState::set_origin(Origin { parent, from })`. The parent keeps no child list; rebuild it by scanning `origin()` when needed.
+- Fulfil a delegation: run one child session per `req.tasks`, then write the summary back with `session.admit(&Message::tool(&req.tool_call_id, summary))` and continue the same session with `Agent::resume(session.load()?)`.
 - Each instance has its own `Session`; `Registry` only answers "which instances are running, what state are they in, can they be cancelled". Terminal states are settled by the kernel itself, the host does not settle them (`Registry::complete/fail` only take effect on `Pending`).
 - Tree-style dispatch and responsibility-driven orchestration are implemented by the application layer (one `Tool` plus its own handle table). See `docs/DESIGN.md` Section 9.
 

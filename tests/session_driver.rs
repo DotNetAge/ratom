@@ -210,7 +210,10 @@ async fn needs_input_round_is_not_committed() {
         .await
         .unwrap();
 
-    let Outcome::Stopped { reason, request, .. } = &out else {
+    let Outcome::Stopped {
+        reason, request, ..
+    } = &out
+    else {
         panic!("应停下来等外部答复");
     };
     assert_eq!(*reason, StopReason::NeedsInput);
@@ -230,7 +233,10 @@ async fn delegated_round_commits_tool_use_and_leaves_result_open() {
         .run(Agent::ask("分头做").tool(Fan).llm(llm.clone()))
         .await
         .unwrap();
-    let Outcome::Stopped { reason, request, .. } = &out else {
+    let Outcome::Stopped {
+        reason, request, ..
+    } = &out
+    else {
         panic!("委派应停下来交单");
     };
     assert_eq!(*reason, StopReason::Delegated);
@@ -251,7 +257,11 @@ async fn delegated_round_commits_tool_use_and_leaves_result_open() {
     let mut next = out.messages().to_vec();
     next.push(Message::tool("call-9", "子会话已完成"));
     let out = session
-        .run(Agent::resume(next).tool(Fan).llm(Scripted::new(vec![content("收口", None)])))
+        .run(
+            Agent::resume(next)
+                .tool(Fan)
+                .llm(Scripted::new(vec![content("收口", None)])),
+        )
         .await
         .unwrap();
     assert_eq!(out.answer(), Some("收口"));
@@ -362,4 +372,52 @@ async fn policy_decline_keeps_cursor_where_it_was() {
     assert_eq!(session.window().base, before, "宿主说不动就不动");
     // 宿主明确不动时库不覆盖：这一轮收尾后循环已取消，仍是上下文压力。
     assert_eq!(out.stop(), StopReason::ContextPressure);
+}
+
+/// fork 与回收共用同一条边界：前一轮带未兑现工具时，分叉点必须继续往前收。
+#[test]
+fn prefix_upto_stops_at_self_consistent_boundary() {
+    use ratom::{RunId, Turn, TurnStart, UsageLedger, WindowState};
+    use std::time::Duration;
+
+    let mut s = s();
+    for text in ["问一", "答一", "问二"] {
+        s.admit(&Message::user(text)).unwrap();
+    }
+    let turns = vec![
+        Turn {
+            index: 0,
+            run: RunId::from("rt-1"),
+            iteration: 0,
+            input: 0..1,
+            output: 1,
+            tools: vec!["bash".into()], // 产出带工具调用：它的结果在下一轮输入里
+            start: TurnStart::Prompt,
+            usage: None,
+            duration: Duration::ZERO,
+        },
+        Turn {
+            index: 1,
+            run: RunId::from("rt-2"),
+            iteration: 0,
+            input: 1..3,
+            output: 3,
+            tools: vec![],
+            start: TurnStart::ToolLoop,
+            usage: None,
+            duration: Duration::ZERO,
+        },
+    ];
+    let window = WindowState::default();
+    s.state_mut()
+        .restore(3, turns, window, UsageLedger::default());
+
+    // 请求从第 1 轮分叉，但第 0 轮工具未兑现 → 边界收到 0
+    let p = s.prefix_upto(1).unwrap();
+    assert_eq!(p.end_seq, 0, "分叉点收到自洽处");
+    assert!(p.turns.is_empty());
+    assert!(p.messages.is_empty());
+
+    // 越界报错，不悄悄夹取
+    assert!(s.prefix_upto(9).is_err());
 }

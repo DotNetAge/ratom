@@ -166,6 +166,7 @@ Ok(ToolResult::needs_input(ExternalInputRequest::new(
 - `request.tool_call_id` 由内核收尾前回填；返回请求后不发送 `tool_exec_end`，同轮剩余工具不执行，那一轮不提交。
 - 内核**不会**重跑工具：宿主补一条 `Message::tool(&request.tool_call_id, reply.as_tool_text())` 后 `Agent::resume(history)` 重起。授权是重入式的——批准登记在注入的 policy 实例上，模型下一轮重调时 `decide` 命中 `Allow` 才真执行。回答只有两种：配合 / 不配合（取消归入不配合）。
 - 同一 assistant 消息的多个工具调用中，写类与问人类串行（仅连续只读工具可并发，结果仍按调用顺序回填）；首个请求即收尾，后续调用没有 `tool` 结果，端点要求配对时内核的 `normalize_tool_pairs` 会补。
+- 同一条通路还有第二种单据：`ToolResult::delegate(DelegateRequest::new(vec![DelegatedTask { id, prompt, preset, budget }]))`。工具自己不跑 `Agent`，只上交「要做什么」，运行以 `Stop(Delegated)` 收尾，宿主按 `req.tasks` 起子会话，再用 `session.admit(&Message::tool(&req.tool_call_id, 汇总))` 写回并续跑。`prompt` 必须自足（子会话看不到本会话上下文）。完整形状见 `references/tool-guide.md` §3.2b；内核自带 `subagent` 工具即其最小实现，不进任何预设。
 
 ### 6. 取消与超时
 
