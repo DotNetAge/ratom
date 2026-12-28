@@ -17,7 +17,7 @@ serde_json = "1"     # 自定义工具时解析参数
 |---|---|---|
 | `openai` | 开 | 内置 HTTP 客户端（含 wasm 绑定）；关闭后必须自己实现 `Llm` |
 | `control` | 开 | `Registry` / `RunHandle` / `Status` 控制平面与 `Agent::registry()` |
-| `tools` | 关 | 参考工具集：`tools::file` 六个文件工具、`tools::task`（`task_write`/`task_list`）、`tools::ask_user`、`Toolkit` 与 `Preset`、`tools::limits`/`memory`；native 侧启用 `regex`/`globset`/`image` 可选依赖。`tools::error`/`hash`/`state`/`path` 始终编译 |
+| `tools` | 关 | 参考工具集：`tools::file` 六个文件工具、`tools::task`（`task_write`/`task_list`）、`tools::ask_user`、`tools::subagent`（声明式委派，不进任何预设）、`Toolkit` 与 `Preset`、`tools::limits`/`memory`；native 侧启用 `regex`/`globset`/`image` 可选依赖。`tools::error`/`hash`/`state`/`path` 始终编译 |
 
 只要纯循环内核：
 
@@ -63,7 +63,7 @@ pub enum Outcome {
     Answer { text: String, messages: Arc<[Message]>, usage: Usage, run_id: RunId },
     Stopped {
         reason: StopReason,
-        request: Option<ExternalInputRequest>,
+        request: Option<ExternalRequest>,
         detail: Option<String>,
         messages: Arc<[Message]>,
         usage: Usage,
@@ -73,9 +73,20 @@ pub enum Outcome {
 ```
 
 - `Answer`：模型给出了最终答案。`answer()` / `messages()` / `usage()` / `run_id()` 是两态共有的取值方法。
-- `Stopped`：没给出最终答案。`stop()` 给 `StopReason`（`Finished` / `ToolLoop` / `MaxIterations` / `Error` / `NeedsInput` / `HookAbort`），`request()` 给问人单据，`detail()` 给中止或失败说明。
+- `Stopped`：没给出最终答案。`stop()` 给 `StopReason`（`Finished` / `ToolLoop` / `MaxIterations` / `Error` / `NeedsInput` / `HookAbort` / `Delegated`），`request()` 给外部单据，`detail()` 给中止或失败说明。
 
-判断方法：`Stopped` 且 `request().is_some()` 是「等你回答」；`detail().is_some()` 是「有原因的中止（钩子/错误）」；都不是就是自然停下。
+判断方法：`Stopped` 且 `request().is_some()` 是「有单据要外部兑现」（问人或委派）；`detail().is_some()` 是「有原因的中止（钩子/错误）」；都不是就是自然停下。
+
+外部单据是一枚枚举，两种形状共用一个字段：
+
+```rust
+pub enum ExternalRequest {
+    Input(ExternalInputRequest),     // 等人回答：授权、选择
+    Delegate(DelegateRequest),       // 派活出去：宿主调度后兑现
+}
+```
+
+用 `as_input()` / `as_delegate()` 分别取；`is_input()` 判断是不是问人。
 
 ## 五、失败与错误
 
@@ -272,6 +283,7 @@ let agent = Toolkit::new(".")
 | `ToolExecEnd { name, call_id, duration, success, result, error }` | 工具执行完成（问人路径不发） |
 | `MessageAppended(Arc<Message>)` | 本次事务内新产生一条消息 |
 | `NeedsInput(ExternalInputRequest)` | 工具要求人回答 |
+| `Delegated(DelegateRequest)` | 工具上交委派单据 |
 | `FinalAnswer(String)` | 最终答案文本 |
 | `Stop(StopReason)` | 每轮一次，终局再发一次 |
 | `Complete(Arc<[Message]>)` | 所有终止路径各一次，带完整上下文 |
@@ -285,6 +297,7 @@ let agent = Toolkit::new(".")
 | 正常轮 | `ThinkingDelta*` → `ThinkingDone` → `ContentDelta*` → `TokenUsage` → `LoopEnd` →（有工具时）`ToolExecStart` / `ToolExecEnd` → 下一轮 |
 | 最终轮 | … → `FinalAnswer` → `Stop(Finished)` → `Complete` |
 | 问人 | … → `NeedsInput` → `Stop(NeedsInput)` → `Complete`（无 `ToolExecEnd`） |
+| 委派 | … → `Delegated` → `Stop(Delegated)` → `Complete`（无 `ToolExecEnd`） |
 | 错误 / 中止 | … → `Stop(Error \| HookAbort \| MaxIterations)` → `Complete` |
 
 `MessageAppended` 是通知，不是提交：**不要在 `on_event` 里持久化**，逐条落盘等于逐条提交，失败轮会留下脏数据。要存，用 `Session`。
@@ -331,6 +344,30 @@ if let Outcome::Stopped { request: Some(req), .. } = out {
 - `ExternalReply` 只有两个字段：`approved` 与 `answer`。取消不是暂停，取消就是一次回答（`approved = false`），模型据此决定下一步。
 - `as_tool_text()` 把回答转成回灌给模型的那条 tool 文本（`用户已授权` / `用户未授权：理由` 等）。
 - `ask_user` 工具是这套协议的一个实现，`details` 的形态是 `{"questions":[{"id","header","question","options":[{"label","description"}]}]}`，每题 2–3 个互斥选项，界面自动附「其他」自由输入。
+
+## 十一·二、把活派出去
+
+工具也能上交一份委派单据：内核把「我要派活」变成一份纯数据交给宿主，谁去跑、先后怎么排、并行多少、要不要重试，全在宿主手里。
+
+```rust
+use ratom::{Agent, Message, Outcome};
+
+if let Outcome::Stopped { request: Some(req), .. } = out {
+    if let Some(delegate) = req.as_delegate() {
+        // delegate.tasks 里每个任务有稳定 id 与自足的 prompt，子会话看不到本会话上下文
+        let results = run_them_in_parallel(&delegate.tasks);   // 宿主的活
+        session.admit(&Message::tool(&delegate.tool_call_id, results))?;
+        let out = session.run(Agent::resume(session.load()?)).await?;
+    }
+}
+```
+
+要点：
+
+- 委派与问人共用一个 `request` 字段，用 `as_delegate()` / `as_input()` 区分。
+- 内核只上交单据，不排先后、不 join、不重试，也不在本进程里跑第二个 Agent。
+- 宿主把结果作为本轮工具结果送回，模型据此继续推理。
+- `subagent` 工具（`tools` feature）是这套协议的一个实现：一次调用可带多个任务并行派发（一次最多 8 个），每个任务给一个稳定 id 与自足的 prompt。它不进任何预设，要显式注册：`Toolkit::new(".").subagent_tool(agent)`。
 
 ## 十二、取消
 
