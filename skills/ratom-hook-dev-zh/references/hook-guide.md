@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## 目录
 
@@ -31,7 +31,7 @@ updated: 2026-12-26
 
 说明 `LoopHook` 的执行时机、顺序、四种返回值语义、`AbortReason` 与收尾规则，并给出完整可运行示例与常见模式。
 
-相关文档（均在 ratom 仓库内）：`docs/USAGE.md`（库使用）、`docs/TOOL_GUIDE.md`（工具开发）、`docs/DESIGN.md`（设计）。
+相关文档（均在 ratom 仓库内）：`docs/USAGE.md`（库使用）、`docs/TOOL_GUIDE.md`（工具开发）、`AGENTS.md`（军规与不变量）。
 
 ## 一、钩子能做什么、不能做什么
 
@@ -77,7 +77,7 @@ for iteration in 0..max_iterations:
     若 assistant 没有 tool_calls:
         FinalAnswer → Complete → Stop(Finished) → 返回 Outcome::Answer
     否则:
-        Stop(ToolLoop) → 串行执行工具 → LoopEnd
+        Stop(ToolLoop) → 执行工具（连续只读可并发，结果按调用顺序回填）→ LoopEnd
 ```
 
 - `iteration` 从 `0` 开始，每轮递增。

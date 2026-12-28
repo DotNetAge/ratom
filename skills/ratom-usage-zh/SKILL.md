@@ -86,7 +86,7 @@ match out {
 
 优先级 builder > 环境变量 > 默认值；环境变量空串视为未设置。`timeout` 只作用于单次模型请求。
 
-`ModelParams` 是聚合结构（`Default` 可用，七个采样字段为 `Option` 或空 `Vec`）：`None` / 空 `stop` 在线格式中整键省略，保证严格 OpenAI 端点不会因未知字段 400；`top_k` 是厂商扩展（官方 OpenAI 无此字段），确认端点支持再设；`top_p`/`presence_penalty`/`frequency_penalty` 为非有限浮点（NaN/Inf）时在发送前本地报 `LlmError::Protocol`，库不做端点范围裁剪。参数只挂在 `ChatRequest.params` 上，内置 `OpenAi` 从 `req.params` 取。`extra` 是「不用 `serde_json::Value` 当万能载荷」的唯一窄口径例外（`AGENTS.md` §2、`docs/DESIGN.md` 决策 17）：仅透传端点专有顶层未知键，`#[serde(flatten)]` 平铺、默认空 map 与旧请求体逐键等价；14 个保留键（与 `WireRequest` 字段一一对应，含 `enable_thinking`/`max_tokens` 等）和空键由 `validate_extra` 发送前本地拒绝。完整示例见 `references/usage-guide.md` 第七节。
+`ModelParams` 是聚合结构（`Default` 可用，七个采样字段为 `Option` 或空 `Vec`）：`None` / 空 `stop` 在线格式中整键省略，保证严格 OpenAI 端点不会因未知字段 400；`top_k` 是厂商扩展（官方 OpenAI 无此字段），确认端点支持再设；`top_p`/`presence_penalty`/`frequency_penalty` 为非有限浮点（NaN/Inf）时在发送前本地报 `LlmError::Protocol`，库不做端点范围裁剪。参数只挂在 `ChatRequest.params` 上，内置 `OpenAi` 从 `req.params` 取。`extra` 是「不用 `serde_json::Value` 当万能载荷」的唯一窄口径例外（`AGENTS.md` §2）：仅透传端点专有顶层未知键，`#[serde(flatten)]` 平铺、默认空 map 与旧请求体逐键等价；14 个保留键（与 `WireRequest` 字段一一对应，含 `enable_thinking`/`max_tokens` 等）和空键由 `validate_extra` 发送前本地拒绝。完整示例见 `references/usage-guide.md` 第七节。
 
 CLI（`src/bin/ratom.rs`）专属环境变量，库本身不读取：`RATOM_THINKING=0/false/off` 关闭思考（线格式为**省略** `enable_thinking`，其余取值保持默认开启；**不写任何厂商键**）；`RATOM_MAX_TOKENS=<正整数>` 限长（非法/空/0/负数/小数/溢出视为未设置）；`RATOM_EXTRA_JSON='{"reasoning_effort":"none"}'` 透传端点专有/未类型化顶层键（必须是非空 JSON 对象；非法 JSON/非对象/空对象/保留键一律 exit 1 并给中英双语指引，不静默忽略）。注意通道差异：`/v1/chat/completions` 上 `RATOM_THINKING=0`、`enable_thinking:false`、顶层 `think:false` 都未清空 reasoning（`think` 是原生 `/api/chat` 的键）；该 `/v1` 端点有效的是 `reasoning_effort:"none"`，经 `RATOM_EXTRA_JSON` 发送后 reasoning=0。详见 `CLI.md`「端点专有键与思考开关」。CLI 另支持可重复的 `-i/--image <path>` 与 `-f/--file <path>`（仅 UTF-8 文本，正文上限 25000 字符，超限头尾截断），`--` 后全为问题文本，未识别参数仍按旧规则拼成问题；详见 `CLI.md`。
 
@@ -141,13 +141,18 @@ impl Llm for FixedLlm {
 
 正常轮次顺序：流式增量 → `thinking_done` → `token_usage` → `message_appended`（assistant）→ `stop(tool_loop)` → 每个工具 `tool_exec_start`/`tool_exec_end`/`message_appended` → `loop_end`。连续只读工具可并发执行，但上述事件仍按原始调用顺序发出；工具返回图片时在最后一条 `message_appended(tool)` 之后追加一条 user 图片消息的 `message_appended`。最终轮：流式增量 → `thinking_done` → `token_usage` → `message_appended`（assistant）→ `final_answer` → `complete` → `stop(finished)`。
 
-### 6.1 会话持久化
+### 6.1 会话与持久化
 
-- 落盘实现 `Session`（`append` / `load`；要存用量再覆写 `record_turn`）；`message_appended` 只是通知，不得当作提交信号，也不得用 `on_event` 做持久化。
-- 恢复：`session.run(agent)` 直接接着会话跑；一次性场景可用 `.history(loaded)`。历史首条是 `system` 时不要再 `.system(...)`，否则上下文出现两条 system。
+- 三种载体选一种：不带会话就是 `Agent::run()`——不落任何东西，历史就是你自己传的那段；`MemorySession` 在进程内，是 `session.run` 的默认载体；`FileSession` 每会话一个 JSONL（native only），`FileSessionStore` 管档案目录（默认 `<cwd>/.agents/sessions`）。
+- `session.run(agent)` 接着会话跑；`message_appended` 只是通知，不得当作提交信号，也不得用 `on_event` 做持久化。
+- 自己实现存储要写 `id` / `sponsor` / `responder` / `workspace` / `append` / `load` 与一对状态槽（`state` / `state_mut`）；账本、轮次、视图、钩子都是状态槽投影出的默认方法。协议上刻意没有批量追加、按区间读、回滚。
+- 跨重启继续就是同一行：重开 id 把线读回来，`session.run(Agent::ask(q))` 一字不改。
+- 别把三件事混掉：回收是 `session.rewind(n)`（物理删到底，边界可能更早）；fork 是 `prefix_upto(n)` / `FileSessionStore::fork(..)`；上下文压缩只移动视图游标与 `brief`，历史一行不删。
+- 历史首条是 `system` 时不要再 `.system(...)`，否则上下文出现两条 system。
 - 落盘清空 `reasoning`（或全局设 `.echo_reasoning(false)`），否则严格端点拒绝回传的 `reasoning_content`。
-- `Err` 返回的是 `Failure`，上下文在 `Failure::messages()`；与 `complete` 事件同一份快照。
-- `system` 不入会话（每轮由宿主重建），会话里只有 user / assistant / tool。落盘直接用库内 `FileSession`，最短用法见 `references/usage-guide.md` 19.2。
+- `Err` 返回的是 `Failure`，上下文在 `Failure::messages()`；与 `complete` 事件同一份快照，同样要落盘。
+- `system` 不入会话（每轮由宿主重建），会话里只有 user / assistant / tool。
+- `session.status()` 告诉界面会话现在处在哪：`Idle` / `Running` / `Stopped(StopReason)` / `Cancelled` / `Failed(原因)`。它是运行期事实，**不落盘**——重开一律 `Idle`。`FileSession` 最短程序见 `references/usage-guide.md` 19.2。
 
 问人路径：`stop(tool_loop)` → `tool_exec_start` → `needs_input` → `complete` → `stop(needs_input)`；委派同形，把 `needs_input` 换成 `delegated`、终局换成 `stop(delegated)`。两条都不发 `tool_exec_end` 与 `loop_end`。错误/中止/轮数耗尽：`complete` → `abort` 钩子（LIFO，无事件）→ `stop(error|max_iterations|finished)`。
 
@@ -170,13 +175,14 @@ impl Llm for FixedLlm {
 
 ```rust
 let reply = ExternalReply::approve();          // 取消 / 拒绝用 deny(reason)
-let mut history = out.messages().to_vec();
-history.push(Message::tool(&request.tool_call_id, reply.as_tool_text()));
-let done = session.run(Agent::resume(history).tool(TransferMoney)).await?;
+session.admit(&Message::tool(&request.tool_call_id, reply.as_tool_text()))?;   // 入线并占号
+let done = session.run(Agent::resume(session.load()?).tool(TransferMoney)).await?;  // 起点就是会话这一行
 ```
 
+不带会话时同一流程要自己拿着那轮未提交的消息：`let mut history = out.messages().to_vec();` 补 `tool` 消息，再 `Agent::resume(history).run()`。从会话行起的 `Agent::resume` 必须与会话前缀逐条相等，否则 `Error::State`——两种形态不要混着拼。
+
 - 没有「恢复」接口，也没有 pending 队列：停 → 补一条 `role=tool` 消息 → 重起。内核不会自动重跑那个工具；授权是重入式的，模型下一轮重调、policy 命中 `Allow` 才真执行。
-- 同一 assistant 消息多个工具调用时串行执行，遇到第一个要求人回答的调用立即收尾；后续调用未执行且没有 `tool` 结果。宿主不用补：每次请求前内核会规范化配对（缺结果补 `工具调用未执行: 会话在结果返回前中断`、误位结果归拢到所属 assistant 之后、无出处 `tool` 消息丢弃），否则 DeepSeek 一类严格端点整轮 400。
+- 同一 assistant 消息多个工具调用时，写类与问人类串行（只有连续只读工具可并发，结果仍按调用顺序回填），遇到第一个要求人回答的调用立即收尾；后续调用未执行且没有 `tool` 结果。宿主不用补：每次请求前内核会规范化配对（缺结果补 `工具调用未执行: 会话在结果返回前中断`、误位结果归拢到所属 assistant 之后、无出处 `tool` 消息丢弃），否则 DeepSeek 一类严格端点整轮 400。
 - 问人在 `Registry` 中结算为 `Completed`；重起用新 `run_id`，同一条线索由宿主传下去的同一个 `Session` 串起来。
 
 ### 9. 取消
@@ -221,7 +227,7 @@ registry.unregister("run-1");
 
 ### 11. 多 Agent：只用 Registry
 
-内核不执行子代理：`subagent`（`tools` feature）只把 `DelegateRequest` 上交宿主，调度与 join 归宿主；也没有 `collect_results`。并行跑多个实例只要三件事：
+内核不执行子代理：`subagent`（`tools` feature，`Toolkit::subagent_tool(agent)` 装）只把 `DelegateRequest` 上交宿主，调度与 join 归宿主；它不进任何预设，不处理 `Stop(Delegated)` 的宿主不能装它。也没有 `collect_results`。并行跑多个实例只要三件事：
 
 ```rust
 let reg = Registry::new();
@@ -241,7 +247,7 @@ for h in reg.list() { println!("{} {:?}", h.id(), h.status()); }
 - 子会话要记来处：`SessionState::set_origin(Origin { parent, from })`，父侧不存子列表，需要时回扫 `origin()` 重建。
 - 兑现委派：按 `req.tasks` 起子会话跑完，用 `session.admit(&Message::tool(&req.tool_call_id, 汇总))` 写回，再 `Agent::resume(session.load()?)` 续跑同一会话。
 - 每个实例配自己的 `Session`；`Registry` 只回答「有哪些实例在跑、状态如何、能不能取消」。终态由内核自己结算，宿主不替它结算（`Registry::complete/fail` 只对 `Pending` 生效）。
-- 树状派发、职责驱动编排都由应用层自己实现（一个 `Tool` + 自己的句柄表）。见 `docs/DESIGN.md` §九。
+- 树状派发、职责驱动编排都由应用层自己实现（一个 `Tool` + 自己的句柄表）；库只提供会话与 `Origin`，不替你调度。
 
 ### 12. 易忽略细节
 

@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## 目录
 
@@ -33,7 +33,7 @@ updated: 2026-12-28
 
 面向库使用者的完整说明：如何引入、配置、发起运行、读事件、处理终局、问人、取消、登记运行实例；第十九节给出两个完整可运行程序。
 
-相关文档（均在 ratom 仓库内）：项目总览见 `README.md`，命令行见 `CLI.md`，工具开发见 `docs/TOOL_GUIDE.md`，钩子见 `docs/HOOK_GUIDE.md`，设计取舍见 `docs/DESIGN.md`，文件会话格式与恢复规则见 `docs/DESIGN-SESSION.md`。
+相关文档（均在 ratom 仓库内）：项目总览见 `README.md`，命令行见 `CLI.md`，工具开发见 `docs/TOOL_GUIDE.md`，钩子见 `docs/HOOK_GUIDE.md`，军规与不变量见 `AGENTS.md`，文件会话的可执行契约见 `tests/file_session.rs`。
 
 ## 一、引入与 Feature 开关
 
@@ -332,11 +332,18 @@ let out = session.run(Agent::ask("先看看 Cargo.toml")).await?;
 let out = session.run(Agent::ask("那 tests 呢")).await?;   // 接着上一轮
 ```
 
-实现方要写的只有 `id` / `sponsor` / `responder` / `workspace` / `append` / `load` 与一对状态槽（`state` / `state_mut`）；用量账本、轮次、视图与钩子都是状态槽投影出的默认方法。协议上不做批量追加、按区间读取、回滚——那会逼出部分提交，而事务语义正是要避免它。
+实现方要写的只有 `id` / `sponsor` / `responder` / `workspace` / `append` / `load` 与一对状态槽（`state` / `state_mut`）；用量账本、轮次、视图与钩子都是状态槽投影出的默认方法，要落用量就覆写 `record_turn`。协议上不做批量追加、按区间读取、回滚——那会逼出部分提交，而事务语义正是要避免它。
 
 - `MemorySession`：进程内，跑完即弃；`run()` 的默认载体。
-- 内核不内置 `FileSession`：`docs/DESIGN-SESSION.md` 给出宿主侧参考规范（`.agents/sessions/` 下每会话一个 JSONL、崩溃残行处理、按 id 反向读恢复），第十九节给出完整可运行的 JSONL `FileSession` 实现。
-- 宿主也可自己实现 `Session`（远程、加密、共享存储），内核不知道差别。
+- `FileSession`（native only）随库出厂：`FileSessionStore::default()` 把档案放在 `<cwd>/.agents/sessions`，每会话一个 JSONL 加一个 `usage.jsonl` 旁路；`base`、`fork`、回收、用量旁路与委派兑现的可执行契约在 `tests/file_session.rs`，最短用法见第十九节 19.2。
+- `session.status()` 回答「这条会话现在怎么样」：`Idle` / `Running` / `Stopped(StopReason)` / `Cancelled` / `Failed(原因)`。它是运行期事实，不落盘——重开一律 `Idle`。
+- 三件容易混的操作：
+
+- 回收（从第 n 轮到末尾）动存储：`session.rewind(n)` 把 n.. 永久删掉，返回 `Rewind { requested, effective, dropped_turns, note }`——实际边界可能更早，以保证工具配对自洽。它是写钩子：不覆写的实现返回 `Error::State`。
+- fork 是复制：`session.prefix_upto(n)` 取出前缀（消息、轮次、已花用量、末尾 `seq`）给新会话作起点；`FileSessionStore::fork(&from, turn, sponsor, responder)` 建子会话、记来处、继承父会话的落盘开关；`store.children(parent)` 列子会话。
+- 上下文压缩从不删：最近一次调用的输入占用越过 `context_limit`（默认 1M）的 `pressure_at`（默认 0.8）时，会话先问 `context_policy`（若装了）要一个 `Slide`；`Slide::To { at, brief }` 把视图起点移到 `at`（必须落在某一轮输入起点，否则忽略），`brief` 存成领头的摘要；`Decline` 或报错都不动游标，库不覆盖宿主的判断。没装策略时库自己滑（按平均每轮成本估）且不留摘要。两种情况历史都一行不删。
+
+宿主也可自己实现 `Session`，内核不知道差别。
 
 ## 十一、停下来问人
 
@@ -345,14 +352,15 @@ let out = session.run(Agent::ask("那 tests 呢")).await?;   // 接着上一轮
 ```rust
 use ratom::{Agent, ExternalReply, Message, Outcome};
 
-if let Outcome::Stopped { request: Some(req), messages, .. } = out {
+if let Outcome::Stopped { request: Some(req), .. } = out {
     // req.details 自带 UI 需要的全部信息（问题列表、授权范围…）
     let reply = ExternalReply::approve();           // 或 ::answer("…") / ::deny("理由") / ::cancel()
-    let mut history: Vec<Message> = messages.to_vec();
-    history.push(Message::tool(&req.tool_call_id, reply.as_tool_text()));
-    let out = Agent::resume(history).run().await?;
+    session.admit(&Message::tool(&req.tool_call_id, reply.as_tool_text()))?;
+    let out = session.run(Agent::resume(session.load()?)).await?;
 }
 ```
+
+不带会话时同一轮要自己拿着：`out.messages()` 是那轮未提交消息的唯一副本，补上 `tool` 消息再 `Agent::resume(history).run()`。两种形态都合法；从会话行起的 `Agent::resume` 必须与会话前缀逐条相等，否则 `Error::State`。
 
 要点：
 
@@ -489,7 +497,7 @@ let out = Agent::ask("…").tool(Bash::new()).use_zh().run().await?;
 - 自定义 `Tool` 的 `description(&self, lang)` / `parameters(&self, lang)` 收 `Lang`，由实现自己决定是否两套。
 - CLI 输出、`Error` 的 `Display`、日志属宿主可见面，不进模型上下文，不做双语。
 
-设计口径见 `docs/DESIGN-LANG.md`。
+模型面文案的开关与判据见 `crate::lang` 与 `AGENTS.md`「文案」段。
 
 ## 十九、完整可运行示例
 

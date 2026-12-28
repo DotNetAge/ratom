@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Contents
 
@@ -33,7 +33,7 @@ updated: 2026-12-28
 
 A complete guide for library users: how to add the crate, configure it, start runs, read events, handle outcomes, ask a human, cancel, and register run instances; section 19 gives two complete runnable programs.
 
-Related documents (all inside the ratom repository): for the project overview see `README.md`, for the command line see `CLI.md`, for tool development see `docs/TOOL_GUIDE.md`, for hooks see `docs/HOOK_GUIDE.md`, for design trade-offs see `docs/DESIGN.md`, and for the host-side file session reference specification see `docs/DESIGN-SESSION.md`.
+Related documents (all inside the ratom repository): for the project overview see `README.md`, for the command line see `CLI.md`, for tool development see `docs/TOOL_GUIDE.md`, for hooks see `docs/HOOK_GUIDE.md`, for invariants and hard rules see `AGENTS.md`, and for the executable file-session contract see `tests/file_session.rs`.
 
 ## 1. Setup and Feature Flags
 
@@ -332,11 +332,18 @@ let out = session.run(Agent::ask("Take a look at Cargo.toml first")).await?;
 let out = session.run(Agent::ask("And the tests?")).await?;   // continues the thread
 ```
 
-An implementation writes seven members: `id` / `sponsor` / `responder` / `workspace` / `append` / `load` plus the state slots `state` / `state_mut`; usage ledger, turns, view and hooks are default methods projected from the state. The protocol deliberately offers no batch append, range read or rollback — that would force partial commits, and transaction semantics exist precisely to avoid that.
+An implementation writes seven members: `id` / `sponsor` / `responder` / `workspace` / `append` / `load` plus the state slots `state` / `state_mut`; usage ledger, turns, view and hooks are default methods projected from the state, so persisting usage means overriding `record_turn`. The protocol deliberately offers no batch append, range read or rollback — that would force partial commits, and transaction semantics exist precisely to avoid that.
 
 - `MemorySession`: in-process, discarded once the run ends; the default carrier of `run()`.
-- Use the shipped `FileSession` (native only): `FileSessionStore::default()` archives under `<cwd>/.agents/sessions`, one JSONL per session plus a `usage.jsonl` sidecar; the file format and recovery rules are in `docs/DESIGN-SESSION.md` section 4, and section 19 above shows the shortest usage.
-- The host may also implement `Session` itself (remote, encrypted, shared storage); the kernel cannot tell the difference.
+- `FileSession` (native only) ships in the crate: `FileSessionStore::default()` archives under `<cwd>/.agents/sessions`, one JSONL per session plus a `usage.jsonl` sidecar; the executable contract for `base`, `fork`, rewind, the usage sidecar and delegation fulfillment is `tests/file_session.rs`, and section 19.2 shows the shortest usage.
+- `session.status()` answers "where is this session right now": `Idle` / `Running` / `Stopped(StopReason)` / `Cancelled` / `Failed(reason)`. It is a runtime fact and is never written to disk — a reopened session is `Idle`.
+- Three operations that are easy to confuse:
+
+- Recycling (turn n to the end) rewrites the store: `session.rewind(n)` drops turns n.. for good and returns `Rewind { requested, effective, dropped_turns, note }` — the effective boundary may be earlier so tool pairing stays consistent. It is a write hook: an implementation that does not override it returns `Error::State`.
+- Forking copies: `session.prefix_upto(n)` returns the prefix (messages, turns, spent usage, end `seq`) to seed a new session; `FileSessionStore::fork(&from, turn, sponsor, responder)` creates that child, records where it came from and inherits the parent's fsync policy; `store.children(parent)` lists children.
+- Compaction never deletes: when the last prompt crosses `pressure_at` (default 0.8) of `context_limit` (default 1M) the session asks `context_policy` (if installed) for a `Slide`; `Slide::To { at, brief }` moves the view start to `at` — a turn start, otherwise ignored — and keeps `brief` as the leading summary; `Decline` or an error leaves the cursor alone, the library never overrides the host's judgment. With no policy installed the library slides by itself (averaged per-turn cost) and leaves no summary. History stays intact either way.
+
+The host may also implement `Session` itself; the kernel cannot tell the difference.
 
 ## 11. Stopping to Ask a Human
 
@@ -345,14 +352,15 @@ When a tool needs input from a human (authorization, a choice) it returns `ToolR
 ```rust
 use ratom::{Agent, ExternalReply, Message, Outcome};
 
-if let Outcome::Stopped { request: Some(req), messages, .. } = out {
+if let Outcome::Stopped { request: Some(req), .. } = out {
     // req.details carries everything the UI needs (question list, authorization scope, ...)
     let reply = ExternalReply::approve();           // or ::answer("…") / ::deny("reason") / ::cancel()
-    let mut history: Vec<Message> = messages.to_vec();
-    history.push(Message::tool(&req.tool_call_id, reply.as_tool_text()));
-    let out = Agent::resume(history).run().await?;
+    session.admit(&Message::tool(&req.tool_call_id, reply.as_tool_text()))?;
+    let out = session.run(Agent::resume(session.load()?)).await?;
 }
 ```
+
+Without a session, the same round is kept in hand: `out.messages()` is the only copy of the uncommitted round, push the `tool` message onto it and `Agent::resume(history).run()`. Both forms are legal; `Agent::resume` from a session line must match the session prefix or the run fails with `Error::State`.
 
 Key points:
 
@@ -489,7 +497,7 @@ let out = Agent::ask("…").tool(Bash::new()).use_zh().run().await?;
 - A custom `Tool`'s `description(&self, lang)` / `parameters(&self, lang)` receive `Lang`; the implementation decides whether to provide two sets.
 - CLI output, `Error`'s `Display` and logs are host-facing, do not enter the model context, and are not bilingual.
 
-For the design rationale see `docs/DESIGN-LANG.md`.
+For the model-facing text switches and rules see `crate::lang` and the copy section of `AGENTS.md`.
 
 ## 19. Complete Runnable Examples
 

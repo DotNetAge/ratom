@@ -87,7 +87,7 @@ match out {
 
 Precedence: builder > environment variables > defaults; an empty environment variable is treated as unset. `timeout` applies to a single model request only.
 
-`ModelParams` is an aggregate struct (`Default` works; the seven sampling fields are `Option` or an empty `Vec`): `None` / an empty `stop` means the whole key is omitted from the wire format, so strict OpenAI endpoints never return 400 for unknown fields; `top_k` is a vendor extension (official OpenAI has no such field), set it only after confirming the endpoint supports it; `top_p`/`presence_penalty`/`frequency_penalty` that are non-finite floats (NaN/Inf) fail locally with `LlmError::Protocol` before sending, the library does no endpoint range clamping. Parameters ride only on `ChatRequest.params`, and the built-in `OpenAi` reads them from `req.params`. `extra` is the single narrow exception to "do not use `serde_json::Value` as a catch-all payload" (`AGENTS.md` §2, `docs/DESIGN.md` decision 17): it only passes through endpoint-specific unknown top-level keys, flattened via `#[serde(flatten)]`, with an empty map by default giving a request body key-for-key identical to older versions; the 14 reserved keys (one-to-one with `WireRequest` fields, including `enable_thinking`/`max_tokens`) and empty keys are rejected locally by `validate_extra` before sending. For a complete example see section 7 of `references/usage-guide.md`.
+`ModelParams` is an aggregate struct (`Default` works; the seven sampling fields are `Option` or an empty `Vec`): `None` / an empty `stop` means the whole key is omitted from the wire format, so strict OpenAI endpoints never return 400 for unknown fields; `top_k` is a vendor extension (official OpenAI has no such field), set it only after confirming the endpoint supports it; `top_p`/`presence_penalty`/`frequency_penalty` that are non-finite floats (NaN/Inf) fail locally with `LlmError::Protocol` before sending, the library does no endpoint range clamping. Parameters ride only on `ChatRequest.params`, and the built-in `OpenAi` reads them from `req.params`. `extra` is the single narrow exception to "do not use `serde_json::Value` as a catch-all payload" (`AGENTS.md` §2): it only passes through endpoint-specific unknown top-level keys, flattened via `#[serde(flatten)]`, with an empty map by default giving a request body key-for-key identical to older versions; the 14 reserved keys (one-to-one with `WireRequest` fields, including `enable_thinking`/`max_tokens`) and empty keys are rejected locally by `validate_extra` before sending. For a complete example see section 7 of `references/usage-guide.md`.
 
 CLI (`src/bin/ratom.rs`) only environment variables, not read by the library itself: `RATOM_THINKING=0/false/off` turns thinking off (the wire format **omits** `enable_thinking`; any other value keeps the default of on; **no vendor key is written**); `RATOM_MAX_TOKENS=<positive integer>` caps length (invalid/empty/0/negative/decimal/overflow counts as unset); `RATOM_EXTRA_JSON='{"reasoning_effort":"none"}'` passes through endpoint-specific / untyped top-level keys (must be a non-empty JSON object; invalid JSON / non-object / empty object / reserved keys all exit 1 with bilingual guidance, never silently ignored). Note the channel difference: on `/v1/chat/completions`, `RATOM_THINKING=0`, `enable_thinking:false` and top-level `think:false` all fail to clear reasoning (`think` is a native `/api/chat` key); the effective switch on that `/v1` endpoint is `reasoning_effort:"none"`, which gives reasoning=0 when sent via `RATOM_EXTRA_JSON`. See "the endpoint-specific keys section" of `CLI.md`. The CLI also supports repeatable `-i/--image <path>` and `-f/--file <path>` (UTF-8 text only, body capped at 25000 characters, head-and-tail truncation on overflow); everything after `--` is question text, and unrecognized arguments are still joined into the question under the old rule; see `CLI.md`.
 
@@ -142,13 +142,18 @@ The kernel only takes the streaming path; a custom `Llm` must yield `Chunk::Done
 
 Normal turn order: streaming deltas → `thinking_done` → `token_usage` → `message_appended` (assistant) → `stop(tool_loop)` → for each tool `tool_exec_start`/`tool_exec_end`/`message_appended` → `loop_end`. Consecutive read-only tools may run concurrently, but the events above are still emitted in the original call order; when a tool returns images, a `message_appended` for a user image message is appended after the last `message_appended(tool)`. Final turn: streaming deltas → `thinking_done` → `token_usage` → `message_appended` (assistant) → `final_answer` → `complete` → `stop(finished)`.
 
-### 6.1 Session persistence
+### 6.1 Sessions and persistence
 
-- Persistence implements `Session` (`append` / `load`; override `record_turn` to persist usage); `message_appended` is only a notification and must not be treated as a commit signal, nor may `on_event` be used for persistence.
-- Resuming: `session.run(agent)` continues directly on the session; one-off cases can use `.history(loaded)`. When the first history entry is `system`, do not call `.system(...)` again, otherwise the context ends up with two system messages.
+- Three carriers, pick one: no session means `Agent::run()` — nothing is persisted, history is whatever you pass; `MemorySession` is in-process and is the default carrier for `session.run`; `FileSession` writes one JSONL per session (native only), with `FileSessionStore` owning the archive root (`<cwd>/.agents/sessions` by default).
+- `session.run(agent)` continues on the session; `message_appended` is only a notification and must not be treated as a commit signal, nor may `on_event` be used for persistence.
+- A custom storage implementation writes `id` / `sponsor` / `responder` / `workspace` / `append` / `load` plus the two state slots (`state` / `state_mut`); the ledger, turns, view and hooks are defaults projected from the state slot. The protocol deliberately has no batch append, range read or rollback.
+- Resuming after a restart is the same one line: reopen the id, the line is read back, `session.run(Agent::ask(q))` unchanged.
+- Do not confuse three things: recycling is `session.rewind(n)` (physically cut to the end, the boundary may land earlier); forking is `prefix_upto(n)` / `FileSessionStore::fork(..)`; compaction only moves the view cursor and `brief`, not one history line.
+- When the first history entry is `system`, do not call `.system(...)` again, otherwise the context ends up with two system messages.
 - Strip `reasoning` when persisting (or set `.echo_reasoning(false)` globally), otherwise strict endpoints reject the echoed `reasoning_content`.
-- The `Err` value is a `Failure`, whose context is in `Failure::messages()`; the same snapshot as the `complete` event.
-- `system` never enters the session (rebuilt by the host each turn); the session holds only user / assistant / tool. To persist, use the shipped `FileSession`; shortest usage is in `references/usage-guide.md` 19.2.
+- The `Err` value is a `Failure`, whose context is in `Failure::messages()`; it is the same snapshot as the `complete` event and must be persisted too.
+- `system` never enters the session (rebuilt by the host each turn); the session holds only user / assistant / tool.
+- `session.status()` tells the UI where the session stands: `Idle` / `Running` / `Stopped(StopReason)` / `Cancelled` / `Failed(reason)`. It is a runtime fact and is **never written to disk** — a reopened session is always `Idle`. Shortest `FileSession` program: `references/usage-guide.md` 19.2.
 
 Ask-a-human path: `stop(tool_loop)` → `tool_exec_start` → `needs_input` → `complete` → `stop(needs_input)`. Delegation has the same shape with `delegated` and `stop(delegated)` in place of `needs_input`. Neither emits `tool_exec_end` or `loop_end`. Error/abort/iteration exhaustion: `complete` → `abort` hook (LIFO, no events) → `stop(error|max_iterations|finished)`.
 
@@ -171,13 +176,14 @@ After a tool returns `ToolResult::needs_input`, this run finishes normally as `O
 
 ```rust
 let reply = ExternalReply::approve();          // use deny(reason) to cancel / reject
-let mut history = out.messages().to_vec();
-history.push(Message::tool(&request.tool_call_id, reply.as_tool_text()));
-let done = session.run(Agent::resume(history).tool(TransferMoney)).await?;
+session.admit(&Message::tool(&request.tool_call_id, reply.as_tool_text()))?;  // enters the line and takes a seq
+let done = session.run(Agent::resume(session.load()?).tool(TransferMoney)).await?;  // start point is the session line
 ```
 
+Without a session the same flow keeps the uncommitted round in hand: `let mut history = out.messages().to_vec();` push the `tool` message, then `Agent::resume(history).run()`. `Agent::resume` from a session line must match the session prefix, otherwise `Error::State` — never stitch the two forms together.
+
 - There is no "resume" API and no pending queue: stop → append one `role=tool` message → start again. The kernel does not re-run that tool automatically; authorization is re-entrant, the model calls again on the next turn and the tool only truly executes when the policy hits `Allow`.
-- When one assistant message holds multiple tool calls they run serially, and the run wraps up immediately at the first call that asks a human; later calls are not executed and have no `tool` result. The host does not need to patch them: before every request the kernel normalizes pairing (missing results get `tool call not executed: the session was interrupted before the result arrived` (Chinese text under the Zh pack), misplaced results are moved after their assistant message, orphan `tool` messages are dropped), otherwise strict endpoints like DeepSeek return 400 for the whole turn.
+- When one assistant message holds multiple tool calls, write-class and ask-user-class ones run serially (only consecutive read-only tools may run concurrently, results are still filled in call order), and the run wraps up immediately at the first call that asks a human; later calls are not executed and have no `tool` result. The host does not need to patch them: before every request the kernel normalizes pairing (missing results get `tool call not executed: the session was interrupted before the result arrived` (Chinese text under the Zh pack), misplaced results are moved after their assistant message, orphan `tool` messages are dropped), otherwise strict endpoints like DeepSeek return 400 for the whole turn.
 - Asking a human settles as `Completed` in `Registry`; the restart uses a new `run_id`, and the same thread is tied together by the same `Session` handed down by the host.
 
 ### 9. Cancellation
@@ -222,7 +228,7 @@ registry.unregister("run-1");
 
 ### 11. Multi-agent: Registry only
 
-The kernel has no "sub-agent", and no `subagent` / `collect_results` tool. Running multiple instances in parallel needs only three things:
+The kernel has no executing sub-agent and no `collect_results` tool: a delegation is a request the host fulfils. The `subagent` tool (`tools` feature, installed by `Toolkit::subagent_tool(agent)`) is the minimal declarative implementation — it runs no `Agent` itself, ships in no preset, and a host that does not handle `Stop(Delegated)` must not install it. Running multiple instances in parallel needs only three things:
 
 ```rust
 let reg = Registry::new();
@@ -242,7 +248,7 @@ for h in reg.list() { println!("{} {:?}", h.id(), h.status()); }
 - Record where a child session came from: `SessionState::set_origin(Origin { parent, from })`. The parent keeps no child list; rebuild it by scanning `origin()` when needed.
 - Fulfil a delegation: run one child session per `req.tasks`, then write the summary back with `session.admit(&Message::tool(&req.tool_call_id, summary))` and continue the same session with `Agent::resume(session.load()?)`.
 - Each instance has its own `Session`; `Registry` only answers "which instances are running, what state are they in, can they be cancelled". Terminal states are settled by the kernel itself, the host does not settle them (`Registry::complete/fail` only take effect on `Pending`).
-- Tree-style dispatch and responsibility-driven orchestration are implemented by the application layer (one `Tool` plus its own handle table). See `docs/DESIGN.md` Section 9.
+- Tree-style dispatch and responsibility-driven orchestration are implemented by the application layer (one `Tool` plus its own handle table); the library gives you sessions and `Origin`, it does not schedule for you.
 
 ### 12. Easy-to-miss details
 
@@ -262,6 +268,7 @@ for h in reg.list() { println!("{} {:?}", h.id(), h.status()); }
 - Never rewrite, delete or reorder existing messages; the library may only append at the tail (hook `Append`) or the host appends a `tool` message.
 - Never skip `Message::tool(&request.tool_call_id, ...)` when resuming after a reply, otherwise the model sees an incomplete tool call sequence.
 - Never mistake a hook `Abort`, a tool `Err`, or `Outcome::Stopped{NeedsInput}` for a run error; `run()` returns `Result<Outcome, Failure>`, match on the two states and `Failure::error()`.
+- Never treat `session.status()` as structured error information: `Failed` carries one human-readable sentence for the UI, while the error itself (and its context) is in `Failure`.
 - Never drop history in the `Err` branch: `Failure::messages()` is the complete context at interruption time, and both persisting and continuing the conversation rely on it.
 - Never rely on tools registered via `.tool(...)` in `.executor(...)` mode.
 - Never block or perform long synchronous IO in an event callback; send work to a channel when async handling is needed.

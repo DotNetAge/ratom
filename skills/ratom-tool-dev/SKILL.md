@@ -24,7 +24,7 @@ A tool declares its name, description, JSON Schema and async execution logic thr
 - Implementing or troubleshooting a custom `ToolExecutor`, `Toolbox` registration and tool dispatch
 - Wrapping or constraining the built-in `Bash` tool
 
-For overall library usage, events, asking the user and restarting, `Registry`, the reference tool set `Toolkit` and the `skill`/`mcp` manifests, see the `ratom-usage` skill; dispatching and multi-Agent orchestration are not part of this library (`docs/DESIGN.md` §9); for hooks see the `ratom-hook-dev` skill.
+For overall library usage, events, asking the user and restarting, `Registry`, the reference tool set `Toolkit` and the `skill`/`mcp` manifests, see the `ratom-usage` skill; executing a delegation (who runs the child work, how to join) and multi-Agent orchestration are not part of this library; a tool only hands up the request (`AGENTS.md` §3); for hooks see the `ratom-hook-dev` skill.
 
 ## Core Decision Routing
 

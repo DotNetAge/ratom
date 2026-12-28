@@ -48,7 +48,7 @@ Each iteration (starting from 0):
     AfterLLM hooks (priority ascending):
         same semantics as above; messages now contains this round's assistant output, no tool results yet
     no tool_calls → final_answer → complete → stop(finished) → Outcome::Answer
-    has tool_calls → stop(tool_loop) → execute tools serially → loop_end
+    has tool_calls → stop(tool_loop) → execute tools (consecutive read-only ones may run concurrently, results applied in call order) → loop_end
 ```
 
 - `priority()` defaults to `0`; smaller numbers run first; equal priorities keep registration order.
@@ -162,6 +162,10 @@ let out = Agent::ask(question)
     .run()
     .await;
 ```
+
+### 6.1 Where hooks are assembled
+
+Hooks ride on the driver, not on the executor: when a `Session` drives the run, register them on the session (`session.hook(h)`, or `SessionState::push_hook`) before `session.run(agent)`. Hooks put on an `Agent` apply only to a direct `Agent::run()`; stacking a second layer on the Agent while a session drives it is a bug, not a fallback.
 
 ### 7. Details of Append
 

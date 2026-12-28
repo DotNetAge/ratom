@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Contents
 
@@ -27,9 +27,9 @@ updated: 2026-12-28
 
 Explains how to write custom tools for `ratom`: the `Tool` protocol, the three ingredients of the return value, parameter validation, context access, cancellation, authorization requests, `Toolbox` and custom `ToolExecutor`, plus a complete runnable program.
 
-> Scope: `Tool::execute -> Result<ToolResult, BoxError>`, the kernel's image channel / result fallback / read-only concurrency, `bash`'s `justification` and `prefix_rule`, the three-part receipts from `tools::error`, and full-level parameter normalization in `tools::args`. The `tools` feature provides six file tools, `Toolkit` and `task_write` / `task_list` / `ask_user` / `subagent` (the last one ships in no preset); `skill` (kernel `src/skill.rs`) on native discovers `.agents/skills` → `~/.agents/skills` by default, and injecting a `SkillRegistry` from the host overrides that; `mcp` only parses the `.agents/mcp.json` → `~/.agents/mcp.json` manifest, and the client runtime belongs to the ecosystem package. Dispatching and multi-Agent orchestration are not part of this library (`DESIGN.md` §9).
+> Scope: `Tool::execute -> Result<ToolResult, BoxError>`, the kernel's image channel / result fallback / read-only concurrency, `bash`'s `justification` and `prefix_rule`, the three-part receipts from `tools::error`, and full-level parameter normalization in `tools::args`. The `tools` feature provides six file tools, `Toolkit` and `task_write` / `task_list` / `ask_user` / `subagent` (the last one ships in no preset); `skill` (kernel `src/skill.rs`) on native discovers `.agents/skills` → `~/.agents/skills` by default, and injecting a `SkillRegistry` from the host overrides that; `mcp` only parses the `.agents/mcp.json` → `~/.agents/mcp.json` manifest, and the client runtime belongs to the ecosystem package. Executing a delegation and multi-Agent orchestration are not part of this library; a tool only hands up the request (`AGENTS.md` §3).
 
-Related documents (all inside the ratom repository): `docs/USAGE.md` (library usage), `docs/HOOK_GUIDE.md` (hooks), `docs/DESIGN.md` (design), `docs/DESIGN-TOOLS.md` (reference tool set).
+Related documents (all inside the ratom repository): `docs/USAGE.md` (library usage), `docs/HOOK_GUIDE.md` (hooks), `docs/TOOL_GUIDE.md` (this document), `AGENTS.md` (invariants and hard rules).
 
 ## 1. Where Tools Sit in the Loop
 
@@ -440,7 +440,7 @@ let bash = Bash::new()
 
 ## 9. Reference Tool Set (the `tools` Feature)
 
-`DESIGN-TOOLS.md` is the complete specification of the reference tool set; this section only lists the entry points. The `tools` feature is off by default; when enabled, assemble it in one step through `Toolkit`:
+This section only lists the entry points; the authoritative parameters and semantics live in `src/tools/` and `docs/TOOL_GUIDE.md`. The `tools` feature is off by default; when enabled, assemble it in one step through `Toolkit`:
 
 ```rust
 use std::sync::Arc;
@@ -463,7 +463,7 @@ let agent = Toolkit::new(workdir)
 
 - **File-class**: `ls` `read` (supports image reading, requires `with_image_reading(true)`) `grep` `glob` are read-only and declare `supports_parallel() = true`; `write` `edit` validate before writing (when `FileState` is injected), hard-reject protected paths, and route writes outside the working directory through the three-state `PermissionPolicy`. Limits are centralized in `FileLimits` (each character budget 20000, below the kernel's `TOOL_RESULT_MAX_CHARS = 25000`).
 - **Task-class** (`task_write` / `task_list`): replaces the whole list (no ids, no state machine), and the receipt gives only a summary; when `TaskStore` is not injected it returns a `missing_context` guidance error. `Toolkit::task_tools(agent)` can add these two tools separately.
-- **Ask-class** (`ask_user`): only sends the request and does no UI; 1–3 questions per call, 2–3 mutually exclusive options per question, `header` ≤12 characters, `details.questions` is the normalized question list. Constraint: only the first request in a round takes effect and the rest are dropped (`DESIGN-TOOLS.md` §9.2).
+- **Ask-class** (`ask_user`): only sends the request and does no UI; 1–3 questions per call, 2–3 mutually exclusive options per question, `header` ≤12 characters, `details.questions` is the normalized question list. Constraint: only the first request in a round takes effect and the rest are dropped (the `ask_user` implementation in `src/tools/task.rs` is the contract).
 - **Skills and MCP manifest**: on native, `FsSkillRegistry::new(workdir)` dynamically discovers `SKILL.md` under `.agents/skills` → `~/.agents/skills` (accepting `skill.md`, project overrides user), and `with_roots` extends the directories; `SkillDoc.location` gives the resource base in the receipt, but read permission is still decided by the host's `FileState`. `ratom::mcp::discover(workdir)` reads `mcpServers` from `.agents/mcp.json` → `~/.agents/mcp.json`, and `McpToolProvider` lets the ecosystem package produce a `ToolExecutor`; the kernel does not start MCP servers.
 - **Template library**: errors of all tools (including `Bash`, the file/task/ask classes and the kernel `skill`) are built through `ratom::tools::error` (`guide` three-part, `missing_param`, `invalid_value`, `unknown_param`, `missing_context`, `cancelled`, `command_failed`, etc.); parameter name resolution goes through `ratom::tools::args` full-level normalization accepting six naming conventions, which custom tools can reuse directly.
 

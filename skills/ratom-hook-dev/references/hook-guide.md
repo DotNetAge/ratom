@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## Contents
 
@@ -31,7 +31,7 @@ updated: 2026-12-26
 
 Explains `LoopHook`'s execution timing, ordering, the four return-value semantics, `AbortReason`, and teardown rules, with a complete runnable example and common patterns.
 
-Related documents (all inside the ratom repository): `docs/USAGE.md` (library usage), `docs/TOOL_GUIDE.md` (tool development), `docs/DESIGN.md` (design).
+Related documents (all inside the ratom repository): `docs/USAGE.md` (library usage), `docs/TOOL_GUIDE.md` (tool development), `AGENTS.md` (invariants and hard rules).
 
 ## 1. What Hooks Can and Cannot Do
 
@@ -77,7 +77,7 @@ for iteration in 0..max_iterations:
     if the assistant has no tool_calls:
         FinalAnswer → Complete → Stop(Finished) → return Outcome::Answer
     else:
-        Stop(ToolLoop) → execute tools serially → LoopEnd
+        Stop(ToolLoop) → execute tools (consecutive read-only ones may run concurrently, results in call order) → LoopEnd
 ```
 
 - `iteration` starts at `0` and increments every round.

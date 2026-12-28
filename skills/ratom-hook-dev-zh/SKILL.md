@@ -46,7 +46,7 @@ metadata:
     AfterLLM 钩子（priority 升序）:
         语义同上；此时 messages 已含本轮 assistant 输出，尚无工具结果
     无 tool_calls → final_answer → complete → stop(finished) → Outcome::Answer
-    有 tool_calls → stop(tool_loop) → 串行执行工具 → loop_end
+    有 tool_calls → stop(tool_loop) → 执行工具（连续只读可并发，结果按调用顺序回填）→ loop_end
 ```
 
 - `priority()` 默认 `0`，数值越小越先执行；同优先级保持注册顺序。
@@ -160,6 +160,10 @@ let out = Agent::ask(question)
     .run()
     .await;
 ```
+
+### 6.1 钩子装在哪
+
+钩子挂在驱动者身上，不挂执行器：带 `Session` 驱动时，在 `session.run(agent)` 之前注册到会话上（`session.hook(h)`，或 `SessionState::push_hook`）。挂在 `Agent` 上的钩子只对直连 `Agent::run()` 生效；会话驱动时再往 Agent 上叠第二层是 bug，不是兜底。
 
 ### 7. Append 的细节
 

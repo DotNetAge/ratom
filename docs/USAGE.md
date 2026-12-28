@@ -2,7 +2,7 @@
 
 面向库使用者的完整说明：如何引入、配置、发起运行、读事件、处理终局、问人、取消、登记运行实例。所有 API 以当前 `src/` 为准，可运行示例在 `../examples/usage_guide.rs`。
 
-相关文档：项目总览见 [../README.md](../README.md)，命令行见 [../CLI.md](../CLI.md)，工具开发见 [TOOL_GUIDE.md](TOOL_GUIDE.md)，钩子见 [HOOK_GUIDE.md](HOOK_GUIDE.md)，设计取舍见 [DESIGN.md](DESIGN.md)，文件会话格式与恢复规则见 [DESIGN-SESSION.md](DESIGN-SESSION.md)。
+相关文档：项目总览见 [../README.md](../README.md)，命令行见 [../CLI.md](../CLI.md)，工具开发见 [TOOL_GUIDE.md](TOOL_GUIDE.md)，钩子见 [HOOK_GUIDE.md](HOOK_GUIDE.md)，军规与不变量见 [../AGENTS.md](../AGENTS.md)，文件会话的可执行契约见 [../tests/file_session.rs](../tests/file_session.rs)。
 
 ## 一、引入与 Feature 开关
 
@@ -304,7 +304,8 @@ let out = session.run(Agent::ask("那 tests 呢")).await?;   // 接着上一轮
 实现方要写的只有 `id` / `sponsor` / `responder` / `workspace` / `append` / `load` 与一对状态槽（`state` / `state_mut`）；用量账本、轮次、视图、钩子都由状态槽给默认实现。协议上不做批量追加、按区间读取、回滚——那会逼出部分提交，而事务语义正是要避免它。
 
 - `MemorySession`：进程内，跑完即弃；`run()` 的默认载体。
-- 要落盘用 `FileSession`（库内，native）：`FileSessionStore::default()` 落在 `<cwd>/.agents/sessions`，每个会话一个 JSONL 加一个 `usage.jsonl` 旁路，格式与恢复规则见 [DESIGN-SESSION.md](DESIGN-SESSION.md) §4；`../examples/session.rs` 是最短用法。
+- 要落盘用 `FileSession`（库内，native）：`FileSessionStore::default()` 落在 `<cwd>/.agents/sessions`，每个会话一个 JSONL 加一个 `usage.jsonl` 旁路；`base` / `fork` / 回收 / 用量旁路 / 委派兑现的可执行契约见 [../tests/file_session.rs](../tests/file_session.rs)，`../examples/session.rs` 是最短用法。
+- `session.status()` 给界面看会话此刻在哪：`Idle` / `Running` / `Stopped(StopReason)` / `Cancelled` / `Failed(原因)`。运行期事实，不落盘，重开一律 `Idle`。
 - 宿主也可自己实现 `Session`（远程、加密、共享存储），内核不知道差别。
 
 ## 十一、停下来问人
@@ -314,14 +315,15 @@ let out = session.run(Agent::ask("那 tests 呢")).await?;   // 接着上一轮
 ```rust
 use ratom::{Agent, ExternalReply, Message, Outcome};
 
-if let Outcome::Stopped { request: Some(req), messages, .. } = out {
+if let Outcome::Stopped { request: Some(req), .. } = out {
     // req.details 自带 UI 需要的全部信息（问题列表、授权范围…）
     let reply = ExternalReply::approve();           // 或 ::answer("…") / ::deny("理由") / ::cancel()
-    let mut history: Vec<Message> = messages.to_vec();
-    history.push(Message::tool(&req.tool_call_id, reply.as_tool_text()));
-    let out = Agent::resume(history).run().await?;
+    session.admit(&Message::tool(&req.tool_call_id, reply.as_tool_text()))?;
+    let out = session.run(Agent::resume(session.load()?)).await?;
 }
 ```
+
+不带会话时同一轮要自己拿着：`out.messages()` 是那轮未提交消息的唯一副本，补上 `tool` 消息再 `Agent::resume(history).run()`。从会话行起的 `Agent::resume` 必须与会话前缀逐条相等，否则 `Error::State`。
 
 要点：
 
@@ -461,7 +463,7 @@ let out = Agent::ask("…").tool(Bash::new()).use_zh().run().await?;
 - 自定义 `Tool` 的 `description(&self, lang)` / `parameters(&self, lang)` 收 `Lang`，由实现自己决定是否两套。
 - CLI 输出、`Error` 的 `Display`、日志属宿主可见面，不进模型上下文，不做双语。
 
-设计口径见 [DESIGN-LANG.md](DESIGN-LANG.md)。
+这套开关的判据见 [../AGENTS.md](../AGENTS.md) 文案段与 `src/lang.rs`。
 
 ## 十九、配套示例
 

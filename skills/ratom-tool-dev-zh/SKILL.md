@@ -23,7 +23,7 @@ metadata:
 - 实现或排查自定义 `ToolExecutor`、`Toolbox` 注册与工具分发
 - 需要包装或约束内置 `Bash` 工具
 
-库的整体调用、事件、问人与重起、`Registry`、参考工具集 `Toolkit` 与 `skill`/`mcp` 清单见 `ratom-usage-zh` 技能；派发与多 Agent 编排不在本库（`docs/DESIGN.md` §九）；钩子见 `ratom-hook-dev-zh` 技能。
+库的整体调用、事件、问人与重起、`Registry`、参考工具集 `Toolkit` 与 `skill`/`mcp` 清单见 `ratom-usage-zh` 技能；委派的执行（谁去跑子任务、怎么 join）与多 Agent 编排不在本库，工具只上交单据（`AGENTS.md` §3）；钩子见 `ratom-hook-dev-zh` 技能。
 
 ## 核心决策路由
 
