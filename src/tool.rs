@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::context::RunCx;
 use crate::error::BoxError;
-use crate::input::ExternalInputRequest;
+use crate::input::{DelegateRequest, ExternalInputRequest, ExternalRequest};
 use crate::lang::Lang;
 use crate::message::ToolSpec;
 
@@ -44,8 +44,8 @@ pub struct ToolResult {
     pub text: String,
     /// 图片附件；内核在本轮工具全部结束后作为一条 user 消息追加进上下文。
     pub images: Vec<ImageData>,
-    /// 非空表示这次调用要求人给一个输入，内核就此收尾本次运行。
-    pub request: Option<ExternalInputRequest>,
+    /// 非空表示这次调用要外部答复（问人或委派），内核就此收尾本次运行。
+    pub request: Option<ExternalRequest>,
 }
 
 impl ToolResult {
@@ -63,12 +63,21 @@ impl ToolResult {
         Self {
             text: String::new(),
             images: Vec::new(),
-            request: Some(request),
+            request: Some(ExternalRequest::Input(request)),
         }
     }
 
-    /// 是否在等人回答。
-    pub fn needs_input_pending(&self) -> bool {
+    /// 上交委派单据的结果。`text` 同样置空：结论在子会话里。
+    pub fn delegate(request: DelegateRequest) -> Self {
+        Self {
+            text: String::new(),
+            images: Vec::new(),
+            request: Some(ExternalRequest::Delegate(request)),
+        }
+    }
+
+    /// 是否有请求在等外部兑现（问人或委派）。
+    pub fn request_pending(&self) -> bool {
         self.request.is_some()
     }
 

@@ -27,6 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Event::ContentDelta(d) => println!("{n:02} content_delta {d:?}"),
                 Event::ToolUseDelta(d) => println!("{n:02} tool_use_delta {d:?}"),
                 Event::ThinkingDone => println!("{n:02} thinking_done"),
+                Event::Delegated(d) => println!("{n:02} delegated {d:?}"),
                 Event::TokenUsage {
                     iteration,
                     usage,

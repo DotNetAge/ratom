@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::input::ExternalInputRequest;
+use crate::input::{DelegateRequest, ExternalInputRequest};
 use crate::message::{Message, ToolCallDelta, Usage};
 
 /// 一次思考循环的停止原因。
@@ -25,6 +25,12 @@ pub enum StopReason {
     NeedsInput,
     /// 钩子主动中止。
     HookAbort,
+    /// 工具上交委派请求，本次运行就此收尾；谁去执行由宿主决定。
+    Delegated,
+    /// 上下文越过阈值，会话取消了这次运行：游标已前移，下一次 run 用新视图。
+    ///
+    /// 这个原因只出现在 `Outcome` 上，不经事件发出——事件流此刻已以 `Stop(Error)` 收尾。
+    ContextPressure,
 }
 
 /// 循环对外广播的事件。序列化形态 `{"type": "...", "data": ...}`，`type` 即变体的 snake_case 名。
@@ -84,6 +90,8 @@ pub enum Event {
     MessageAppended(Arc<Message>),
     /// 工具要求人给一个输入。data：`ExternalInputRequest`。
     NeedsInput(ExternalInputRequest),
+    /// 工具上交委派请求。data：`DelegateRequest`。
+    Delegated(DelegateRequest),
     /// 最终答案文本。
     FinalAnswer(String),
     /// 循环停止。每轮 + 终局都会发；终局为 finished / needs_input / hook_abort / error / max_iterations。

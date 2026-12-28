@@ -60,7 +60,7 @@ pub use context::{Cancel, Extensions, RunCx};
 pub use error::{BoxError, Error, Failure, LlmError};
 pub use event::{Event, StopReason};
 pub use hook::{AbortReason, AfterLlm, BeforeLlm, HookResult, LoopHook};
-pub use input::{ExternalInputRequest, ExternalReply};
+pub use input::{DelegateRequest, DelegatedTask, ExternalInputRequest, ExternalReply, ExternalRequest};
 pub use lang::Lang;
 #[cfg(feature = "openai")]
 pub use llm::OpenAi;

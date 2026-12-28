@@ -1,7 +1,8 @@
-//! 「停下来问人」的两张单据：请求与回答。
+//! 两类「要外部答复」的单据与回答。
 //!
-//! 工具需要人给一个输入（授权、选择）时，把请求放进自己的结果里返回，内核看到就
-//! 把这次运行正常收尾——**这不是等待**，运行已经结束，宿主补答复后再起一次。
+//! 工具需要外部给一个输入时，把单据放进自己的结果里返回，内核看到就把这次运行正常
+//! 收尾——**这不是等待**，运行已经结束，宿主补答复后再起一次。两种单据同构：
+//! 问人（`Input`，授权 / 选择）与委派（`Delegate`，派活给子会话）。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,6 +42,96 @@ impl ExternalInputRequest {
         self.tool_call_id = call_id.into();
         self
     }
+}
+
+/// 两种「要外部答复」的单据，共用一个字段：`ToolResult.request` 与 `Outcome::Stopped.request`。
+///
+/// 用一个枚举而不是两个字段，是因为内核的处理完全相同（收尾、回填 `tool_call_id`、
+/// 由宿主兑现后补一条 `tool_result` 再跑）；差别只在宿主怎么兑现，而那是宿主的策略。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+pub enum ExternalRequest {
+    /// 停下来问人。
+    Input(ExternalInputRequest),
+    /// 上交委派：一次调用可带多个任务，宿主并行跑完写回一条汇总结果。
+    Delegate(DelegateRequest),
+}
+
+impl ExternalRequest {
+    /// 对应的 `tool_call.id`（内核回填后必有值）。
+    pub fn tool_call_id(&self) -> &str {
+        match self {
+            ExternalRequest::Input(r) => &r.tool_call_id,
+            ExternalRequest::Delegate(r) => &r.tool_call_id,
+        }
+    }
+
+    /// 由内核在收尾前回填调用 ID。
+    pub fn set_tool_call_id(&mut self, id: impl Into<String>) {
+        let id = id.into();
+        match self {
+            ExternalRequest::Input(r) => r.tool_call_id = id,
+            ExternalRequest::Delegate(r) => r.tool_call_id = id,
+        }
+    }
+
+    /// 是不是在等人回答。
+    pub fn is_input(&self) -> bool {
+        matches!(self, ExternalRequest::Input(_))
+    }
+
+    /// 取出问人单据；委派单据返回 `None`。
+    pub fn as_input(&self) -> Option<&ExternalInputRequest> {
+        match self {
+            ExternalRequest::Input(r) => Some(r),
+            ExternalRequest::Delegate(_) => None,
+        }
+    }
+
+    /// 取出委派单据；问人单据返回 `None`。
+    pub fn as_delegate(&self) -> Option<&DelegateRequest> {
+        match self {
+            ExternalRequest::Input(_) => None,
+            ExternalRequest::Delegate(r) => Some(r),
+        }
+    }
+}
+
+/// 工具上交的委派单据：纯数据，不含 `Session` / `Agent` / 闭包。
+///
+/// 它的存在只为去掉双向依赖——工具不认识 `Agent`，宿主认识单据。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct DelegateRequest {
+    /// 对应的 `tool_call.id`。工具留空，由内核回填；宿主据此写回 `tool_result`。
+    pub tool_call_id: String,
+    /// 一次调用可带多个任务：并行靠这里，不靠同批多个 `tool_call`。
+    pub tasks: Vec<DelegatedTask>,
+    /// 宿主自定义的附加信息，必须可序列化。
+    pub details: Value,
+}
+
+impl DelegateRequest {
+    /// 用一组任务构造；`tool_call_id` 留空待内核回填。
+    pub fn new(tasks: Vec<DelegatedTask>) -> Self {
+        Self {
+            tool_call_id: String::new(),
+            tasks,
+            details: Value::Null,
+        }
+    }
+}
+
+/// 委派单据里的一个子任务。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DelegatedTask {
+    /// 子任务标识，宿主用它命名子会话。
+    pub id: String,
+    /// 交给子会话的首个问题。
+    pub prompt: String,
+    /// 工具集预设名；宿主可忽略。
+    pub preset: Option<String>,
+    /// 轮数或 token 预算上限；宿主可忽略。
+    pub budget: Option<u64>,
 }
 
 /// 人对一次 [`ExternalInputRequest`] 的回答。

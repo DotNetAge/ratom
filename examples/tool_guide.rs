@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::stream;
 use ratom::{
+    ExternalRequest,
     Agent, BoxError, ChatRequest, Chunk, Event, ExternalInputRequest, Lang, Llm, LlmError,
     LlmStream, Message, Outcome, RunCx, Tool, ToolCallDelta, ToolResult, Toolbox, Usage,
 };
@@ -232,7 +233,7 @@ async fn run_check() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     let Outcome::Stopped {
-        request: Some(request),
+        request: Some(ExternalRequest::Input(request)),
         messages,
         ..
     } = out
@@ -335,7 +336,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
             Outcome::Stopped {
-                request: Some(request),
+                request: Some(ExternalRequest::Input(request)),
                 messages,
                 ..
             } => {

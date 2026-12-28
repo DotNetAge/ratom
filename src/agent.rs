@@ -18,7 +18,7 @@ use crate::error::BoxError;
 use crate::error::{Error, Failure, LlmError};
 use crate::event::{Event, StopReason};
 use crate::hook::{AbortReason, AfterLlm, BeforeLlm, HookResult, LoopHook};
-use crate::input::ExternalInputRequest;
+use crate::input::{DelegateRequest, ExternalInputRequest, ExternalRequest};
 use crate::lang::{Lang, pick};
 #[cfg(feature = "openai")]
 use crate::llm::OpenAi;
@@ -84,8 +84,8 @@ pub enum Outcome {
     Stopped {
         /// 为什么停。
         reason: StopReason,
-        /// 要人回答的问题；只有 `reason == NeedsInput` 时非空。
-        request: Option<ExternalInputRequest>,
+        /// 要外部兑现的单据；`NeedsInput` / `Delegated` 时非空。
+        request: Option<ExternalRequest>,
         /// 钩子给出的中止说明；只有 `HookAbort` 时可能有值。
         detail: Option<String>,
         /// 停下那一刻的完整上下文快照。
@@ -135,8 +135,8 @@ impl Outcome {
         }
     }
 
-    /// 要人回答的请求；仅 `Stopped { reason: NeedsInput }` 有值。
-    pub fn request(&self) -> Option<&ExternalInputRequest> {
+    /// 要外部兑现的单据；仅 `NeedsInput` / `Delegated` 有值。
+    pub fn request(&self) -> Option<&ExternalRequest> {
         match self {
             Outcome::Stopped { request, .. } => request.as_ref(),
             Outcome::Answer { .. } => None,
@@ -731,8 +731,26 @@ async fn exec_loop(
                             batch_start.elapsed(),
                             outcome,
                         );
-                        if let Applied::NeedsInput(req) = applied {
-                            return Ok(needs_input(cfg, req, messages, usage, cx));
+                        match applied {
+                            Applied::NeedsInput(req) => {
+                                return Ok(finish_external(
+                                    cfg,
+                                    ExternalRequest::Input(req),
+                                    messages,
+                                    usage,
+                                    cx,
+                                ))
+                            }
+                            Applied::Escalated(req) => {
+                                return Ok(finish_external(
+                                    cfg,
+                                    ExternalRequest::Delegate(req),
+                                    messages,
+                                    usage,
+                                    cx,
+                                ))
+                            }
+                            Applied::Continue => {}
                         }
                     }
                 }
@@ -775,8 +793,26 @@ async fn exec_loop(
                         tool_start.elapsed(),
                         outcome,
                     );
-                    if let Applied::NeedsInput(req) = applied {
-                        return Ok(needs_input(cfg, req, messages, usage, cx));
+                    match applied {
+                        Applied::NeedsInput(req) => {
+                            return Ok(finish_external(
+                                cfg,
+                                ExternalRequest::Input(req),
+                                messages,
+                                usage,
+                                cx,
+                            ))
+                        }
+                        Applied::Escalated(req) => {
+                            return Ok(finish_external(
+                                cfg,
+                                ExternalRequest::Delegate(req),
+                                messages,
+                                usage,
+                                cx,
+                            ))
+                        }
+                        Applied::Continue => {}
                     }
                 }
             }
@@ -905,7 +941,10 @@ fn panic_guide(tool: &str, payload: &(dyn std::any::Any + Send)) -> String {
 /// 一次调用的落账结果。
 enum Applied {
     Continue,
+    /// 工具要求人给一个输入。
     NeedsInput(ExternalInputRequest),
+    /// 工具上交委派请求：仅记录「有请求上交」，不排先后、不 join。
+    Escalated(DelegateRequest),
 }
 
 /// 把一次调用结果写入上下文并广播事件。
@@ -924,10 +963,13 @@ fn apply_outcome(
     match outcome {
         CallOutcome::Done(mut result) if result.request.is_some() => {
             let mut req = result.request.take().expect("已判空");
-            req.tool_call_id = call.id.clone();
+            req.set_tool_call_id(call.id.clone());
             // 提前退出前先 flush 已收集的图片：文本已告诉模型「图像在紧随其后的消息里」。
             flush_images(&cfg.on_event, messages, pending_images);
-            Applied::NeedsInput(req)
+            match req {
+                ExternalRequest::Input(r) => Applied::NeedsInput(r),
+                ExternalRequest::Delegate(r) => Applied::Escalated(r),
+            }
         }
         CallOutcome::Done(result) => {
             let ToolResult { text, images, .. } = result;
@@ -991,20 +1033,29 @@ fn flush_images(
 ///
 /// 不提交、不发 `ToolExecEnd`：缺口留给宿主补答复后重起一次运行时由
 /// `normalize_tool_pairs` 补齐。
-fn needs_input(
+fn finish_external(
     cfg: &RunCfg,
-    req: ExternalInputRequest,
+    request: ExternalRequest,
     messages: Vec<Message>,
     usage: Usage,
     cx: &RunCx,
 ) -> Outcome {
     let context: Arc<[Message]> = Arc::from(messages);
-    emit_with(&cfg.on_event, || Event::NeedsInput(req.clone()));
+    let reason = match &request {
+        ExternalRequest::Input(req) => {
+            emit_with(&cfg.on_event, || Event::NeedsInput(req.clone()));
+            StopReason::NeedsInput
+        }
+        ExternalRequest::Delegate(req) => {
+            emit_with(&cfg.on_event, || Event::Delegated(req.clone()));
+            StopReason::Delegated
+        }
+    };
     emit(&cfg.on_event, Event::Complete(context.clone()));
-    emit(&cfg.on_event, Event::Stop(StopReason::NeedsInput));
+    emit(&cfg.on_event, Event::Stop(reason));
     Outcome::Stopped {
-        reason: StopReason::NeedsInput,
-        request: Some(req),
+        reason,
+        request: Some(request),
         detail: None,
         messages: context,
         usage,
@@ -1620,6 +1671,7 @@ mod tests {
             Event::ToolExecEnd { .. } => "tool_exec_end",
             Event::MessageAppended(_) => "message_appended",
             Event::NeedsInput(_) => "needs_input",
+            Event::Delegated(_) => "delegated",
             Event::FinalAnswer(_) => "final_answer",
             Event::Stop(_) => "stop",
             Event::Complete(_) => "complete",
@@ -2992,6 +3044,7 @@ mod tests {
         assert_eq!(out.answer(), None);
         assert_eq!(out.stop(), StopReason::NeedsInput);
         let req = out.request().expect("应携带问人请求");
+        let req = req.as_input().expect("应为问人单据");
         assert_eq!(req.tool_name, "ask_permission");
         assert_eq!(req.tool_call_id, "call-123");
         assert_eq!(req.arguments, json!({"action": "run"}));

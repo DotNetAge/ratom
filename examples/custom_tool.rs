@@ -5,6 +5,7 @@
 
 use async_trait::async_trait;
 use ratom::{
+    ExternalRequest,
     Agent, BoxError, ExternalInputRequest, Lang, Message, Outcome, RunCx, Tool, ToolResult,
 };
 use serde_json::{Value, json};
@@ -71,7 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
             Outcome::Stopped {
-                request: Some(request),
+                request: Some(ExternalRequest::Input(request)),
                 messages,
                 ..
             } => {
