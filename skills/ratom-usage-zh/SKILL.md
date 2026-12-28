@@ -144,7 +144,7 @@ impl Llm for FixedLlm {
 ### 6.1 会话持久化
 
 - 落盘实现 `Session`（`append` / `get`）；`message_appended` 只是通知，不得当作提交信号，也不得用 `on_event` 做持久化。
-- 恢复：`run_with(&mut session)` 直接接着会话跑；一次性场景可用 `.history(loaded)`。历史首条是 `system` 时不要再 `.system(...)`，否则上下文出现两条 system。
+- 恢复：`session.run(agent)` 直接接着会话跑；一次性场景可用 `.history(loaded)`。历史首条是 `system` 时不要再 `.system(...)`，否则上下文出现两条 system。
 - 落盘清空 `reasoning`（或全局设 `.echo_reasoning(false)`），否则严格端点拒绝回传的 `reasoning_content`。
 - `Err` 返回的是 `Failure`，上下文在 `Failure::messages()`；与 `complete` 事件同一份快照。
 - `system` 不入会话（每轮由宿主重建），会话里只有 user / assistant / tool。完整 `FileSession` 实现见 `references/usage-guide.md` 19.2。
@@ -171,7 +171,7 @@ impl Llm for FixedLlm {
 let reply = ExternalReply::approve();          // 取消 / 拒绝用 deny(reason)
 let mut history = out.messages().to_vec();
 history.push(Message::tool(&request.tool_call_id, reply.as_tool_text()));
-let done = Agent::resume(history).tool(TransferMoney).run_with(&mut session).await?;
+let done = session.run(Agent::resume(history).tool(TransferMoney)).await?;
 ```
 
 - 没有「恢复」接口，也没有 pending 队列：停 → 补一条 `role=tool` 消息 → 重起。内核不会自动重跑那个工具；授权是重入式的，模型下一轮重调、policy 命中 `Allow` 才真执行。
@@ -227,11 +227,11 @@ let reg = Registry::new();
 reg.register("job-0")?;                                   // 可选：不登记也能跑
 let reg2 = reg.clone();
 tokio::spawn(async move {
-    let out = Agent::ask("...")
-        .registry(reg2.clone())          // builder 全部在 run_with 之前
-        .run_id("job-0")
-        .run_with(&mut session)
-        .await;
+    let out = session.run(
+        Agent::ask("...")
+            .registry(reg2.clone())      // builder 全部在 run 之前装好
+            .run_id("job-0"),
+    ).await;
     reg2.unregister("job-0");
 });
 for h in reg.list() { println!("{} {:?}", h.id(), h.status()); }

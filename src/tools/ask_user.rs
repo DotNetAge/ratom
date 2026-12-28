@@ -414,7 +414,12 @@ mod tests {
     use crate::tools::test_support::{cx, cx_cancel};
 
     fn suspended_details(out: ToolResult) -> (ExternalInputRequest, Value) {
-        let req = out.request.expect("ask_user 必须要求外部输入");
+        let req = out
+            .request
+            .expect("ask_user 必须要求外部输入")
+            .as_input()
+            .expect("应是问人单据")
+            .clone();
         assert_eq!(req.tool_name, "ask_user");
         let details = req.details.clone();
         (req, details)
@@ -547,7 +552,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let details = out.request.unwrap().details;
+        let details = out.request.unwrap().as_input().unwrap().details.clone();
         assert_eq!(details["questions"][0]["header"], "选择");
         assert_eq!(details["questions"][0]["options"][0]["label"], "A");
         assert_eq!(details["questions"][0]["options"][1]["label"], "B");

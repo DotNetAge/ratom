@@ -62,8 +62,8 @@ ratom = { version = "0.2.2", default-features = false }
 |---|---|
 | `Agent::ask(text)` | New conversation starting with one user message |
 | `Agent::resume(messages)` | Continue an existing message sequence (a new process, supplying a reply, resuming — all go through it) |
-| `run()` | Equivalent to `run_with(&mut MemorySession::default())`: this conversation is not stored |
-| `run_with(&mut session)` | Uses the given `Session`; the kernel only `append`s after "this turn definitely succeeded" |
+| `run()` | Direct: this conversation is not stored, messages live only in this `Outcome` |
+| `session.run(agent)` | Driven by the session: start comes from the session, successful turns land in it, the next call continues |
 
 Both return `Result<Outcome, Failure>`.
 
@@ -326,15 +326,13 @@ Event order baseline:
 use ratom::{Agent, Identity, MemorySession};
 
 let mut session =
-    MemorySession::new(Identity::Human("ray".into()), Identity::Agent("ratom".into()))?
-        .with_workdir(".");
+    MemorySession::new(Identity::Human("ray".into()), Identity::Agent("ratom".into()))?;
 
-let out = Agent::ask("Take a look at Cargo.toml first")
-    .run_with(&mut session)
-    .await?;
+let out = session.run(Agent::ask("Take a look at Cargo.toml first")).await?;
+let out = session.run(Agent::ask("And the tests?")).await?;   // continues the thread
 ```
 
-The `Session` trait has six members: `id()` / `workdir()` / `sponsor()` / `responder()` / `append(&Message)` / `get() -> Vec<Message>`. The protocol deliberately offers no batch append, range read or rollback — that would force partial commits, and transaction semantics exist precisely to avoid that.
+An implementation writes seven members: `id` / `sponsor` / `responder` / `workspace` / `append` / `load` plus the state slots `state` / `state_mut`; usage ledger, turns, view and hooks are default methods projected from the state. The protocol deliberately offers no batch append, range read or rollback — that would force partial commits, and transaction semantics exist precisely to avoid that.
 
 - `MemorySession`: in-process, discarded once the run ends; the default carrier of `run()`.
 - The kernel does not ship `FileSession`: `docs/DESIGN-SESSION.md` gives the host-side reference specification (one JSONL per session under `.agents/sessions/`, handling of crash-truncated lines, reverse-read recovery by id), and section 19 gives a complete runnable JSONL `FileSession` implementation.
@@ -681,7 +679,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         agent = agent.system("You are a concise assistant.");
     }
 
-    let out = agent.run_with(&mut session).await?;
+    let out = session.run(agent).await?;
 
     match out {
         Outcome::Answer { text, usage, .. } => {

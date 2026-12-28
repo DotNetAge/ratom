@@ -145,7 +145,7 @@ Normal turn order: streaming deltas → `thinking_done` → `token_usage` → `m
 ### 6.1 Session persistence
 
 - Persistence implements `Session` (`append` / `get`); `message_appended` is only a notification and must not be treated as a commit signal, nor may `on_event` be used for persistence.
-- Resuming: `run_with(&mut session)` continues directly on the session; one-off cases can use `.history(loaded)`. When the first history entry is `system`, do not call `.system(...)` again, otherwise the context ends up with two system messages.
+- Resuming: `session.run(agent)` continues directly on the session; one-off cases can use `.history(loaded)`. When the first history entry is `system`, do not call `.system(...)` again, otherwise the context ends up with two system messages.
 - Strip `reasoning` when persisting (or set `.echo_reasoning(false)` globally), otherwise strict endpoints reject the echoed `reasoning_content`.
 - The `Err` value is a `Failure`, whose context is in `Failure::messages()`; the same snapshot as the `complete` event.
 - `system` never enters the session (rebuilt by the host each turn); the session holds only user / assistant / tool. For a complete `FileSession` implementation see `references/usage-guide.md` 19.2.
@@ -172,7 +172,7 @@ After a tool returns `ToolResult::needs_input`, this run finishes normally as `O
 let reply = ExternalReply::approve();          // use deny(reason) to cancel / reject
 let mut history = out.messages().to_vec();
 history.push(Message::tool(&request.tool_call_id, reply.as_tool_text()));
-let done = Agent::resume(history).tool(TransferMoney).run_with(&mut session).await?;
+let done = session.run(Agent::resume(history).tool(TransferMoney)).await?;
 ```
 
 - There is no "resume" API and no pending queue: stop → append one `role=tool` message → start again. The kernel does not re-run that tool automatically; authorization is re-entrant, the model calls again on the next turn and the tool only truly executes when the policy hits `Allow`.
@@ -228,11 +228,11 @@ let reg = Registry::new();
 reg.register("job-0")?;                                   // optional: runs fine without registering
 let reg2 = reg.clone();
 tokio::spawn(async move {
-    let out = Agent::ask("...")
-        .registry(reg2.clone())          // all builder calls happen before run_with
-        .run_id("job-0")
-        .run_with(&mut session)
-        .await;
+    let out = session.run(
+        Agent::ask("...")
+            .registry(reg2.clone())      // all builder calls happen before run
+            .run_id("job-0"),
+    ).await;
     reg2.unregister("job-0");
 });
 for h in reg.list() { println!("{} {:?}", h.id(), h.status()); }

@@ -106,17 +106,19 @@ async fn live_ask_user_then_resume() {
     )
     .expect("身份不同");
 
-    let out = Agent::ask("请用 ask_user 工具问用户最喜欢哪种水果，拿到回答后用一句话下结论")
-        .tool(ratom::tools::AskUserTool::new())
-        .base_url(&base_url)
-        .model(&model)
-        .thinking(false)
-        .on_event(move |event| {
-            if matches!(event, ratom::Event::NeedsInput(_)) {
-                sink.fetch_add(1, Ordering::Relaxed);
-            }
-        })
-        .run_with(&mut session)
+    let out = session
+        .run(
+            Agent::ask("请用 ask_user 工具问用户最喜欢哪种水果，拿到回答后用一句话下结论")
+                .tool(ratom::tools::AskUserTool::new())
+                .base_url(&base_url)
+                .model(&model)
+                .thinking(false)
+                .on_event(move |event| {
+                    if matches!(event, ratom::Event::NeedsInput(_)) {
+                        sink.fetch_add(1, Ordering::Relaxed);
+                    }
+                }),
+        )
         .await
         .expect("真实端点请求应成功");
 
@@ -136,6 +138,10 @@ async fn live_ask_user_then_resume() {
     };
     assert_eq!(out.stop(), ratom::StopReason::NeedsInput);
 
+    let Some(req) = req.as_input() else {
+        panic!("这次停下来应是问人，实际 {:?}", out.stop());
+    };
+
     // details 的形态：{"questions":[{id, header, question, options:[{label, description}]}]}
     let questions = req
         .details
@@ -154,11 +160,13 @@ async fn live_ask_user_then_resume() {
         ExternalReply::answer("西瓜").as_tool_text(ratom::Lang::Zh),
     ));
 
-    let out = Agent::resume(history)
-        .base_url(&base_url)
-        .model(&model)
-        .thinking(false)
-        .run_with(&mut session)
+    let out = session
+        .run(
+            Agent::resume(history)
+                .base_url(&base_url)
+                .model(&model)
+                .thinking(false),
+        )
         .await
         .expect("补答复后应成功");
 

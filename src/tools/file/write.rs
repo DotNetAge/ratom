@@ -404,7 +404,10 @@ mod tests {
             .await
             .unwrap()
             .request
-            .expect("Prompt 应要求外部输入");
+            .expect("Prompt 应要求外部输入")
+            .as_input()
+            .expect("应是问人单据")
+            .clone();
         assert_eq!(req.tool_name, "write");
         assert_eq!(req.details["recoverable"], true);
         assert!(req.details["path"].as_str().is_some());
