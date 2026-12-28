@@ -150,6 +150,41 @@ pub struct Turn {
     pub duration: Duration,
 }
 
+/// 会话此刻的活状态：界面靠它区分「在跑 / 停了 / 上次怎么没跑完」。
+///
+/// 这是运行期事实，**不落盘**：重启后的会话一律 `Idle`。把 `Running` 写进文件只会
+/// 让下次打开时把崩溃当成在跑，比丢掉这条信息更糟。`Stopped` / `Failed` 记的是
+/// **上一次**运行的结果，新一次 `run` 开始即被 `Running` 覆盖。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(tag = "state", content = "detail", rename_all = "snake_case")]
+pub enum SessionStatus {
+    /// 空闲：新会话，或上次运行已收尾（含从磁盘重开）。
+    #[default]
+    Idle,
+    /// 正在跑一次 `run`。
+    Running,
+    /// 上次运行自己收尾了，附停止原因（`ToolLoop` 不会出现在这里）。
+    Stopped(StopReason),
+    /// 上次运行被取消。取消不是失败，会话可以接着跑。
+    Cancelled,
+    /// 上次运行失败，附一句人能读的原因。
+    Failed(Arc<str>),
+}
+
+impl SessionStatus {
+    /// 从 `run` 的结果归纳出状态。
+    fn from_outcome(out: &Result<Outcome, Failure>) -> Self {
+        match out {
+            Ok(Outcome::Answer { .. }) => Self::Stopped(StopReason::Finished),
+            Ok(Outcome::Stopped { reason, .. }) => Self::Stopped(*reason),
+            Err(f) => match f.error() {
+                Error::Cancelled => Self::Cancelled,
+                e => Self::Failed(Arc::from(e.to_string())),
+            },
+        }
+    }
+}
+
 /// `ref` 节点的状态。内容只承载正文，状态单独记：状态要被机器读
 /// （重试、展开、渲染、统计），文本里的一句状态串既不可判定也不可过滤。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +340,7 @@ pub struct SessionState {
     context_limit: u32,
     pressure_at: f32,
     cancel: Cancel,
+    status: SessionStatus,
 }
 
 impl fmt::Debug for SessionState {
@@ -317,6 +353,7 @@ impl fmt::Debug for SessionState {
             .field("seq", &self.seq)
             .field("context_limit", &self.context_limit)
             .field("pressure_at", &self.pressure_at)
+            .field("status", &self.status)
             .finish()
     }
 }
@@ -334,6 +371,7 @@ impl Default for SessionState {
             context_limit: DEFAULT_CONTEXT_LIMIT,
             pressure_at: DEFAULT_PRESSURE_AT,
             cancel: Cancel::new(),
+            status: SessionStatus::Idle,
         }
     }
 }
@@ -420,6 +458,18 @@ impl SessionState {
         self.turns = turns;
         self.window = window;
         self.ledger = ledger;
+        // 重建状态槽后没有任何运行在跑；上一次的终态不属于新实例。
+        self.status = SessionStatus::Idle;
+    }
+
+    /// 会话此刻的活状态。
+    pub fn status(&self) -> &SessionStatus {
+        &self.status
+    }
+
+    /// 驱动侧在 `run` 前后改写状态；宿主不写。
+    pub(crate) fn set_status(&mut self, status: SessionStatus) {
+        self.status = status;
     }
 
     /// 子会话的来处；主会话为 `None`。
@@ -592,6 +642,13 @@ pub trait Session: Send {
         Self: Sized,
     {
         Box::pin(drive(self, agent))
+    }
+
+    /// 会话的活状态：`Idle` / `Running` / `Stopped` / `Cancelled` / `Failed`。
+    ///
+    /// 默认实现读状态槽，存储实现不必覆写。
+    fn status(&self) -> &SessionStatus {
+        self.state().status()
     }
 
     /// 驱动状态槽（读）。
@@ -1004,6 +1061,16 @@ impl Session for MemorySession {
 
 /// 开一次运行：取起点、装钩子、订阅提交、按边界提交，再处置阈值。
 async fn drive(session: &mut dyn Session, agent: Agent) -> Result<Outcome, Failure> {
+    // 活状态在唯一入口处翻牌：`Running` 只在这一次 `run` 期间成立。
+    session.state_mut().set_status(SessionStatus::Running);
+    let out = drive_inner(session, agent).await;
+    session
+        .state_mut()
+        .set_status(SessionStatus::from_outcome(&out));
+    out
+}
+
+async fn drive_inner(session: &mut dyn Session, agent: Agent) -> Result<Outcome, Failure> {
     let run = agent.run_id_value().cloned().unwrap_or_else(new_run_id);
     let lang = agent.lang_value();
     let cancel = session.state().cancel().clone();

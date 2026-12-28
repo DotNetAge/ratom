@@ -11,7 +11,8 @@ use futures::stream;
 use ratom::{
     Agent, BoxError, ChatRequest, Chunk, ContextPolicy, DelegateRequest, DelegatedTask,
     ExternalInputRequest, ExternalRequest, Lang, Llm, LlmError, LlmStream, MemorySession, Message,
-    Outcome, Pressure, Role, RunCx, Session, Slide, StopReason, Tool, ToolResult, Usage,
+    Outcome, Pressure, Role, RunCx, Session, SessionStatus, Slide, StopReason, Tool, ToolResult,
+    Usage,
 };
 use serde_json::{Value, json};
 
@@ -157,6 +158,16 @@ struct DeclineOnce;
 impl ContextPolicy for DeclineOnce {
     fn on_pressure(&mut self, _p: &Pressure) -> Result<Slide, BoxError> {
         Ok(Slide::Decline)
+    }
+}
+
+/// 每次都断线，用来观察 `SessionStatus::Failed`。
+struct Broken;
+
+#[async_trait]
+impl Llm for Broken {
+    async fn stream(&self, _cx: &RunCx, _req: ChatRequest) -> Result<LlmStream, LlmError> {
+        Err(LlmError::Transport("连接被对端重置".into()))
     }
 }
 
@@ -420,4 +431,58 @@ fn prefix_upto_stops_at_self_consistent_boundary() {
 
     // 越界报错，不悄悄夹取
     assert!(s.prefix_upto(9).is_err());
+}
+
+/// 活状态：新建 Idle，跑完记上次结果，失败带原因，下一次 `run` 覆盖。
+#[tokio::test]
+async fn status_reports_idle_then_last_outcome() {
+    let mut session = s();
+    assert!(
+        matches!(session.status(), SessionStatus::Idle),
+        "新会话应是 Idle: {:?}",
+        session.status()
+    );
+
+    session
+        .run(Agent::ask("你好").llm(Scripted::new(vec![content("答", None)])))
+        .await
+        .expect("首问应成功");
+    assert!(
+        matches!(
+            session.status(),
+            SessionStatus::Stopped(StopReason::Finished)
+        ),
+        "跑完应记 Stopped(Finished): {:?}",
+        session.status()
+    );
+
+    let err = session
+        .run(Agent::ask("再问").llm(Broken))
+        .await
+        .expect_err("断线应失败");
+    assert!(
+        err.error().to_string().contains("连接被对端重置"),
+        "失败原因应可读: {:?}",
+        err
+    );
+    match session.status() {
+        SessionStatus::Failed(reason) => {
+            assert!(reason.contains("连接被对端重置"), "{reason}")
+        }
+        other => panic!("应记 Failed: {other:?}"),
+    }
+
+    // 新一次 run 覆盖上一次的终态
+    session
+        .run(Agent::ask("还问").llm(Scripted::new(vec![content("再答", None)])))
+        .await
+        .expect("恢复后应成功");
+    assert!(
+        matches!(
+            session.status(),
+            SessionStatus::Stopped(StopReason::Finished)
+        ),
+        "成功一次后应回到 Stopped(Finished): {:?}",
+        session.status()
+    );
 }
