@@ -1,6 +1,8 @@
 //! OpenAI 兼容 HTTP SSE 客户端：请求体构建、流分片解析与归一化。
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,10 +19,9 @@ use crate::error::LlmError;
 use crate::llm::sse::{SseDecoder, SseEvent};
 use crate::llm::{ChatRequest, Chunk, Llm, LlmStream, ModelParams, validate_extra};
 use crate::message::{Message, Part, Role, ToolCallDelta, Usage};
-use crate::transport::{ByteStream, default_transport};
+use crate::transport::{ByteStream, Transport, default_transport};
 
 /// 内置 OpenAI 兼容客户端。
-#[derive(Clone, Debug)]
 pub struct OpenAi {
     model: String,
     base_url: String,
@@ -28,6 +29,34 @@ pub struct OpenAi {
     timeout: Duration,
     thinking: bool,
     echo_reasoning: bool,
+    transport: Arc<dyn Transport>,
+}
+
+impl Clone for OpenAi {
+    fn clone(&self) -> Self {
+        Self {
+            model: self.model.clone(),
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            timeout: self.timeout,
+            thinking: self.thinking,
+            echo_reasoning: self.echo_reasoning,
+            transport: Arc::clone(&self.transport),
+        }
+    }
+}
+
+impl fmt::Debug for OpenAi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAi")
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("timeout", &self.timeout)
+            .field("thinking", &self.thinking)
+            .field("echo_reasoning", &self.echo_reasoning)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OpenAi {
@@ -40,6 +69,7 @@ impl OpenAi {
             timeout: DEFAULT_TIMEOUT,
             thinking: DEFAULT_THINKING,
             echo_reasoning: DEFAULT_ECHO_REASONING,
+            transport: Arc::from(default_transport()),
         }
     }
 
@@ -95,6 +125,16 @@ impl OpenAi {
         self.echo_reasoning = on;
         self
     }
+
+    /// 注入自定义传输通道，替换默认的 native / wasm 实现。
+    ///
+    /// 浏览器端可借此把请求交给同源代理、宿主壳或自定义 JS `fetch`，
+    /// 让真实模型密钥留在服务端而不进入页面。
+    #[must_use]
+    pub fn transport(mut self, transport: impl Transport + 'static) -> Self {
+        self.transport = Arc::new(transport);
+        self
+    }
 }
 
 #[async_trait]
@@ -107,16 +147,21 @@ impl Llm for OpenAi {
             req.model.as_str()
         };
         let body = build_body(model, &req, self.thinking, self.echo_reasoning)?;
-        let headers = vec![
-            (
-                "Authorization".to_string(),
-                format!("Bearer {}", self.api_key),
-            ),
+        let mut headers = vec![
             ("Content-Type".to_string(), "application/json".to_string()),
             ("Accept".to_string(), "text/event-stream".to_string()),
         ];
-        let transport = default_transport();
-        let bytes = transport
+        if !self.api_key.is_empty() {
+            headers.insert(
+                0,
+                (
+                    "Authorization".to_string(),
+                    format!("Bearer {}", self.api_key),
+                ),
+            );
+        }
+        let bytes = self
+            .transport
             .post(&url, headers, body, cx.cancel_token(), self.timeout)
             .await?;
         let state = StreamState::new(bytes);
@@ -1036,5 +1081,61 @@ mod tests {
         let chunks: Vec<Chunk> = st.pending.drain(..).collect();
         assert!(matches!(&chunks[0], Chunk::Content(s) if s == "tail"));
         assert!(matches!(&chunks[1], Chunk::Done { finish_reason, .. } if finish_reason == "stop"));
+    }
+
+    type SeenRequest = Arc<std::sync::Mutex<Option<(String, Vec<(String, String)>, Vec<u8>)>>>;
+
+    struct CaptureTransport {
+        seen: SeenRequest,
+    }
+
+    #[async_trait]
+    impl Transport for CaptureTransport {
+        async fn post(
+            &self,
+            url: &str,
+            headers: Vec<(String, String)>,
+            body: Vec<u8>,
+            _cancel: &crate::Cancel,
+            _timeout: Duration,
+        ) -> Result<ByteStream, LlmError> {
+            *self.seen.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((url.to_string(), headers, body));
+            Ok(Box::pin(futures::stream::empty()))
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_transport_receives_request_without_empty_auth() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let client = OpenAi::new("m")
+            .base_url("http://127.0.0.1:9999/api/ai-proxy")
+            .api_key("")
+            .transport(CaptureTransport {
+                seen: Arc::clone(&seen),
+            });
+        let cx = RunCx::new(
+            crate::Cancel::new(),
+            crate::context::Extensions::new(),
+            crate::runtime::RunId::from("rt-test"),
+            crate::lang::Lang::En,
+        );
+        let req = ChatRequest {
+            model: String::new(),
+            messages: vec![Message::user("hi")],
+            tools: Vec::new(),
+            temperature: 0.0,
+            thinking: false,
+            params: ModelParams::default(),
+        };
+        let _ = client.stream(&cx, req).await;
+        let (url, headers, body) = seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("injected transport must be called");
+        assert_eq!(url, "http://127.0.0.1:9999/api/ai-proxy/chat/completions");
+        assert!(!headers.iter().any(|(k, _)| k == "Authorization"));
+        assert!(serde_json::from_slice::<Value>(&body).is_ok());
     }
 }

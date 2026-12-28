@@ -18,7 +18,8 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AbortController, Headers, ReadableStreamDefaultReader, Request, RequestInit, Response,
+    AbortController, Headers, ReadableStreamDefaultReader, Request, RequestCredentials,
+    RequestInit, Response,
 };
 
 use crate::context::Cancel;
@@ -49,6 +50,11 @@ impl Transport for WasmTransport {
             opts.set_method("POST");
             opts.set_body(&Uint8Array::from(body.as_slice()).into());
             opts.set_signal(Some(&abort.signal()));
+            // 同源模型代理可直接用 HttpOnly SameSite Cookie 鉴权，真实密钥不进入页面。
+            // 跨源时不带凭据，避免把会话 Cookie 意外发给外部端点。
+            if is_same_origin(url) {
+                opts.set_credentials(RequestCredentials::Include);
+            }
             let h = Headers::new().map_err(js_err)?;
             for (k, v) in &headers {
                 h.set(k, v).map_err(js_err)?;
@@ -166,6 +172,24 @@ fn sleep_ms(ms: i32) -> impl Future<Output = ()> {
     }
     async move {
         let _ = rx.await;
+    }
+}
+
+/// 目标地址与当前页面是否同源。
+fn is_same_origin(url: &str) -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Ok(href) = window.location().href() else {
+        return false;
+    };
+    // 相对路径（如 `/api/ai-proxy`）以当前页面地址解析，同样按同源处理。
+    match (
+        web_sys::Url::new(&href),
+        web_sys::Url::new_with_base(url, &href),
+    ) {
+        (Ok(page), Ok(target)) => page.origin() == target.origin(),
+        _ => false,
     }
 }
 

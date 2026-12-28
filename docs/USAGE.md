@@ -438,7 +438,10 @@ let out = Agent::ask("按技能给出的步骤做事")
 - `Bash` 在 wasm 目标下不存在（浏览器无 shell），`file` / `ask_user` / `toolkit`、`skill::fs` 与 `mcp` 文件发现同样仅 native；内核、SSE 传输层与跨平台工具组件（`tools::error` / `hash` / `state` / `path`，`tools` feature 下还有 `task`，以及 `skill` 协议与 `mcp` 配置解析）可编译到 `wasm32`。
 - `getrandom` 的 wasm 后端需要 `--cfg getrandom_backend="wasm_js"`；仓库 `.cargo/config.toml` 已配置，宿主自行引入时也要配置。
 - 浏览器直连模型端点需端点允许跨域（Ollama：`OLLAMA_ORIGINS='*'`），或宿主经同源代理。
-- 浏览器示例：`../examples/browser/`，把回答流式写进 DOM；已在真实 Chrome（headless）验证：流式追加、连接失败/HTTP 错误/SSE error 帧/流中 abort 均正常收尾。
+- 同源请求（含 `/api/ai-proxy` 这类相对 `base_url`）自动带 `credentials: 'include'`；跨源请求不带凭据，避免会话 Cookie 泄露给外部端点。
+- `.api_key("")` 时不发送 `Authorization` 头，默认占位密钥 `ollama` 需要用空串显式覆盖。
+- 公开 `Transport` trait 与 `ByteStream` 类型可由宿主注入：`OpenAi::new(model).transport(impl Transport)` 保留内置协议与 SSE 解析，只替换 HTTP 传输；`ratom-inpage` 借此支持自定义 JS `fetch` 钩子。真实密钥留在服务端或原生宿主，不进页面。
+- 页内助手：独立项目 [ratom-inpage](https://github.com/DotNetAge/ratom-inpage) 是页内悬浮助手，以静态文件交付。宿主页面引入 `inpage.js` 并调用 `await mount({ baseUrl, model })`，即自动注入悬浮面板（状态栏、可展开的历史卡片、输入框）与默认页面工具（`read_page` / `click_element` / `input_text` / `select_option` / `scroll` / `ask_user`）；`mount({ tools })` 可用 JavaScript 注册额外工具，无需重建 wasm。支持多轮续聊、终止与「问人 → 补答复 → 续跑」。界面与工具文案中英双语，默认英文，`mount({ lang: 'zh' })` 或页面地址加 `?lang=zh` 切中文。鉴权支持同源代理 + HttpOnly Cookie（`auth: 'cookie'`）、短期范围令牌（`auth: 'bearer'`）与自定义 `fetch` 钩子三条路径，真实模型密钥无需进入页面。配置项与构建步骤见 [ratom-inpage 的 README](https://github.com/DotNetAge/ratom-inpage/blob/main/README.md)。已在真实 Chrome（headless）验证：一行挂载、JavaScript 工具桥接、流式追加、页面工具调用、问人续跑、终止、错误收尾与三种鉴权模式均正常。
 
 ## 十七、范围边界
 
@@ -474,7 +477,7 @@ let out = Agent::ask("…").tool(Bash::new()).use_zh().run().await?;
 | `examples/hooks.rs` | 钩子基础示例 | `cargo run --example hooks -- "问题"` |
 | `examples/hook_guide.rs` | 钩子优先级、Append / Abort / Fail | `cargo run --example hook_guide -- --abort` |
 | `examples/session.rs` | `run_with(&mut session)` 与会话恢复 | `cargo run --example session -- /tmp/chat.jsonl 你好` |
-| `examples/browser/` | wasm 目标演示 | 见目录内说明 |
+| [ratom-inpage](https://github.com/DotNetAge/ratom-inpage) | 独立项目：页内助手 `mount()` 一行挂载 + 悬浮面板 + 页面与 JS 工具（wasm 目标） | 构建与运行见其 [README](https://github.com/DotNetAge/ratom-inpage/blob/main/README.md) |
 
 真实端点运行示例：
 

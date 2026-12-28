@@ -116,11 +116,14 @@ web-sys = { version = "0.3", optional = true, features = [
     "AbortController",
     "AbortSignal",
     "Headers",
+    "Location",
     "ReadableStream",
     "ReadableStreamDefaultReader",
     "Request",
+    "RequestCredentials",
     "RequestInit",
     "Response",
+    "Url",
     "Window",
 ] }
 

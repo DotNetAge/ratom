@@ -72,21 +72,6 @@ jobs:
       - name: cargo check wasm32 --no-default-features
         run: cargo check --target wasm32-unknown-unknown --lib --no-default-features
 
-  browser-example:
-    name: 浏览器示例（wasm）
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: examples/browser
-      - name: cargo check（示例独立 crate）
-        working-directory: examples/browser
-        run: cargo check --target wasm32-unknown-unknown
-
   msrv:
     name: MSRV 1.88
     runs-on: ubuntu-latest

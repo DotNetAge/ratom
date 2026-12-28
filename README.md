@@ -140,7 +140,13 @@ End-to-end latency belongs to the model. The kernel's job is to add none of its 
 
 The same crate builds for `wasm32-unknown-unknown`, and the agent loop runs in the user's browser. No server process per session; user files never need uploading first; the page talks directly to any CORS-enabled endpoint, including a model server running on the user's own machine (Ollama needs CORS enabled). Browsers offer no shell or filesystem, so `Bash` and the file tools are not shipped in the wasm build — register your own tools.
 
-Check with `cargo check --target wasm32-unknown-unknown --lib`; the demo in [`examples/browser/`](examples/browser/) streams answers into the DOM.
+Check with `cargo check --target wasm32-unknown-unknown --lib`; the standalone [ratom-inpage](https://github.com/DotNetAge/ratom-inpage) project packages the in-page assistant as static files: a host page calls `await mount({ baseUrl, model })` from `inpage.js` to inject a floating panel and default page tools (read snapshot, click, type, select, scroll, ask the user), with optional tools written in JavaScript. A precompiled static package is available as `ratom-inpage` (`npm install ratom-inpage`); build the package locally with `git clone https://github.com/DotNetAge/ratom-inpage && cd ratom-inpage && python3 scripts/pack_inpage.py`. See [ratom-inpage's README](https://github.com/DotNetAge/ratom-inpage/blob/main/README.md) for options.
+
+![Browser demo: an in-page assistant panel operating the demo task list](docs/browser-demo.en.png)
+
+The demo is bilingual and defaults to English; append `?lang=zh` to the page URL to switch both the interface and the model-facing tool text to Chinese.
+
+For production, keep real model keys off the page: point `.base_url()` at a same-origin proxy (wasm requests to the same origin automatically include cookies, cross-origin requests do not), set `.api_key("")` to omit `Authorization`, or inject a custom transport via `.transport(impl Transport)` to route requests through a host fetch hook. `ratom-inpage` exposes these as `auth: 'cookie'`, `auth: 'bearer'` with a short-lived token, and `fetch`.
 
 ## Installation
 

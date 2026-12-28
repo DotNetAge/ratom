@@ -9,10 +9,14 @@ use futures::Stream;
 use crate::context::Cancel;
 use crate::error::LlmError;
 
-pub(crate) type ByteStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, LlmError>> + Send>>;
+/// 模型响应的字节流。宿主注入自定义传输时返回同类型流即可。
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, LlmError>> + Send>>;
 
+/// 模型 HTTP 传输通道。通过 [`crate::OpenAi::transport`] 注入，
+/// 可把请求交给自有代理、宿主原生壳或自定义 JS `fetch`。
 #[async_trait]
-pub(crate) trait Transport: Send + Sync {
+pub trait Transport: Send + Sync {
+    /// 向模型端点发起 POST，返回响应字节流。
     async fn post(
         &self,
         url: &str,

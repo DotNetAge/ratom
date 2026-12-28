@@ -49,7 +49,7 @@ pub mod skill;
 pub mod tool;
 pub mod tools;
 #[cfg(feature = "openai")]
-pub(crate) mod transport;
+pub mod transport;
 
 pub use async_trait::async_trait;
 
@@ -85,3 +85,4 @@ pub use tool::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use tools::Bash;
+pub use transport::{ByteStream, Transport};

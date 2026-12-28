@@ -140,7 +140,13 @@ cp -r ratom/skills/ratom-* ~/.agents/skills/
 
 同一个 crate 编译到 `wasm32-unknown-unknown`，Agent 循环跑在用户浏览器里。服务端不必按会话准备进程；用户文件不必先上传；页面直连允许跨域的模型端点，含用户本机跑的模型服务（Ollama 需放开跨域）。浏览器不提供 shell 与文件系统，`Bash` 与文件类工具不随包发布，宿主自注册工具。
 
-验证命令 `cargo check --target wasm32-unknown-unknown --lib`；`examples/browser/` 演示把回答流式写进 DOM。
+验证命令 `cargo check --target wasm32-unknown-unknown --lib`；独立项目 [ratom-inpage](https://github.com/DotNetAge/ratom-inpage) 将页内助手打包为静态文件，宿主页面调用 `inpage.js` 的 `await mount({ baseUrl, model })` 即注入悬浮面板与默认页面工具（读快照、点击、输入、选择、滚动、询问用户），并可用 JavaScript 注册额外工具。预编译静态包为 `ratom-inpage`（`npm install ratom-inpage`），可用 `git clone https://github.com/DotNetAge/ratom-inpage && cd ratom-inpage && python3 scripts/pack_inpage.py` 在本地打包。配置项见 [ratom-inpage 的中文说明](https://github.com/DotNetAge/ratom-inpage/blob/main/README.zh-CN.md)。
+
+![浏览器示例：页内助手面板操作演示任务清单](docs/browser-demo.png)
+
+界面为中英双语，默认英文；在页面地址后加 `?lang=zh` 可切换为中文，模型面的工具文案随之切换。
+
+生产环境不要把真实模型密钥放进页面：把 `.base_url()` 指向同源代理（wasm 对同源请求自动携带 Cookie，跨源请求不携带），用 `.api_key("")` 省略 `Authorization`，或通过 `.transport(impl Transport)` 注入自定义传输，把请求交给宿主自己的 `fetch` 通道。`ratom-inpage` 已把这三条路径封装为 `auth: 'cookie'`、配合短期令牌的 `auth: 'bearer'` 与 `fetch` 钩子。
 
 ## 安装
 
