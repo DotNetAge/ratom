@@ -39,6 +39,8 @@ $ ratom "src/ 里哪些文件提到了 TODO？"
 8. 自带 CLI，开箱即用
 9. 默认兼容社区约定：按 `.agents/skills` → `~/.agents/skills` 发现技能，按 `.agents/mcp.json` → `~/.agents/mcp.json` 读取 MCP 清单，每一步都可由宿主覆盖
 10. Agent First：使用、工具开发、钩子开发三套技能随仓库提供，中英双语
+11. 对话自己会留下来：`Session` 驱动运行，只提交成功的轮次，库内自带内存与 JSONL 文件两种实现
+12. 活可以派出去：工具能上交一份委派单据，由宿主调度与兑现，内核不代跑第二个 Agent
 
 ## 安全
 
@@ -83,6 +85,32 @@ async fn main() -> Result<(), ratom::Error> {
 
 模型面文案有两套：默认英文，调用 `Agent::use_zh()` 后工具描述、参数说明、错误回执与结果标记全部转中文，与主模型的语言保持一致——中文模型用中文推理更准，英文模型用英文。自带 CLI 用环境变量切换同一开关：`RATOM_LANG=zh ratom "…"`。
 
+## 会话自己会留下来
+
+只调 `run()`，对话只在本次运行内存里。把 Agent 交给 `Session`，就由会话驱动这次运行：起点取自会话，只提交成功的轮次，下次接着上一轮聊。
+
+```rust
+use ratom::{Agent, FileSessionStore, Identity};
+
+let store = FileSessionStore::default();
+let mut session = match store.latest()? {
+    Some(id) => store.open(id.as_str())?,
+    None => store.create(Identity::Human("ray".into()), Identity::Agent("ratom".into()), None, None)?,
+};
+
+let out = session.run(Agent::ask("当前目录下有哪些文件？")).await?;
+```
+
+`MemorySession` 是进程内版本；`FileSessionStore`（native）在 `<cwd>/.agents/sessions` 下每个会话写一个 JSONL，格式与恢复规则见[使用指南](docs/USAGE.md)。两者都只是 `Session` 的一种实现——远程、加密、共享存储由你补，内核分不出差别。
+
+失败或停下来问人的那一轮不会提交：文件里只有模型真正答完的轮次。事件是运行期动态流，刻意不做历史的第二份副本。
+
+## 活可以派出去
+
+工具不只会问人，也能上交一份委派单据：内核把「要派活」变成一份纯数据交给宿主，谁去跑、先后怎么排、并行多少、要不要重试，全在宿主手里，内核不排先后也不 join。宿主把结果作为本轮工具结果送回，模型接着推理。
+
+`subagent` 工具（`tools` feature）是这套协议的一个实现：一次调用可带多个任务并行派发，每个任务给一个稳定 id 与自足的 prompt（子会话看不到本会话上下文）。
+
 ## 更多示例
 
 `examples/` 下 8 个可运行示例，与指南一一对应：
@@ -108,7 +136,7 @@ ratom 只固定一件事：ReAct 循环。这是所有 Agent 应用共用的骨�
 - 工具与技能来源：静态注册、动态注册、远程代理是三种形态
 - Agent 运行管理：编排语义属于业务，不属于循环
 
-这些位置由独立包或你自己的实现填充。内核不内置编排、不内置沙箱，唯一替你定下的存储决定是不得不定的那一个：`Session` 协议加内存与文件两种实现。四处例外（会话协议、只读批次并发、瞬时故障重发、委派单据）在 `DESIGN.md` 与 `AGENTS.md` 里写明，其余没有替你藏起来的决定。
+这些位置由独立包或你自己的实现填充。内核不内置编排、不内置沙箱，唯一替你定下的存储决定是不得不定的那一个：`Session` 协议加内存与文件两种实现。内核确实替自己定下的四处例外（会话协议、只读批次并发、瞬时故障重发、委派单据）写在 `AGENTS.md` 与使用指南里，其余没有替你藏起来的决定。
 
 同一条赛道上的库，取向各不相同，选错了方向会一直在跟它较劲。rig-core 自述是 opinionated 的库：提供商抽象、向量检索直接做在库里，派生宏随默认 features 打开，crate 内约 10.8 万行 Rust，该版本要求 Rust 1.97.1（以上取自 crates.io 0.47.2 公开元数据）。ratom 相反：src 下 2.2 万行，MSRV 停在 1.88，默认只带一条 OpenAI 兼容 SSE 与一套 ReAct 循环。要的是把提供商、检索、编排都替你抽象好，选前者；要的是这些位置空着等你填、并且整块能塞进宿主进程或浏览器，选 ratom。
 

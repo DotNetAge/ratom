@@ -39,6 +39,8 @@ Answer: `grep -rn TODO src/` finds 12 hits, mostly in agent.rs and llm/openai.rs
 8. Ships with a CLI, ready to use out of the box.
 9. Community-ready by default: discovers skills from `.agents/skills` → `~/.agents/skills` and reads MCP server manifests from `.agents/mcp.json` → `~/.agents/mcp.json`, with every discovery step replaceable by the host.
 10. Agent First: three skill packs — using the library, writing tools, writing hooks — ship with the repository, in Chinese and English.
+11. Conversations persist on their own: `Session` drives the run, keeps only successful turns, and ships with in-memory and JSONL file implementations.
+12. Work can be handed off: a tool may raise a delegate slip that the host schedules and settles, without the kernel running a second agent.
 
 ## Safety
 
@@ -83,6 +85,32 @@ Configuration is three environment variables (`RATOM_BASE_URL` / `RATOM_API_KEY`
 
 Model-facing text ships in two packs. It is English unless you call `Agent::use_zh()`, which switches tool descriptions, parameter docs, error feedback and result markers to Chinese. Match it to the language of the model you run: a Chinese model reasons better in Chinese, an English model in English. The bundled CLI takes the same switch from the environment: `RATOM_LANG=zh ratom "…"`.
 
+## Conversations that persist
+
+`run()` on its own keeps the conversation in memory for the length of one run. Hand the agent to a `Session` and the session drives the run: it supplies the starting point, commits only the turns that succeeded, and picks up where it left off next time.
+
+```rust
+use ratom::{Agent, FileSessionStore, Identity};
+
+let store = FileSessionStore::default();
+let mut session = match store.latest()? {
+    Some(id) => store.open(id.as_str())?,
+    None => store.create(Identity::Human("ray".into()), Identity::Agent("ratom".into()), None, None)?,
+};
+
+let out = session.run(Agent::ask("What files are in the current directory?")).await?;
+```
+
+`MemorySession` is the in-process variant; `FileSessionStore` (native) writes one JSONL per session under `<cwd>/.agents/sessions`, with the format and recovery rules documented in the [usage guide](docs/USAGE.md). Both are plain `Session` implementations — a remote, encrypted or shared store is yours to add, and the kernel cannot tell the difference.
+
+A turn that failed or stopped to ask the user is not committed: the files hold only turns the model actually finished. Events stay a live stream inside the run and are deliberately not a second copy of the history.
+
+## Handing work off
+
+A tool does more than ask the user: it can also hand off a delegate slip. The kernel turns "I want this done elsewhere" into plain data for the host. Who runs it, in what order, how much in parallel, whether to retry — all of that stays with the host; the kernel neither schedules nor joins. The host sends the result back as this turn's tool result and the model keeps reasoning.
+
+The `subagent` tool (behind the `tools` feature) is one implementation of that protocol: one call may carry several tasks to run in parallel, each with a stable id and a self-contained prompt (a child session cannot see this conversation).
+
 ## More examples
 
 Eight runnable examples in [`examples/`](examples/), each mapped to a guide:
@@ -108,7 +136,7 @@ So the kernel prescribes no implementation for these modules and only guarantees
 - Tool and skill sources: static registration, dynamic registration and remote proxies are three different shapes
 - Run management: orchestration semantics belong to the business, not to the loop
 
-Independent packages or your own code fill these positions. The kernel embeds no orchestration and no sandbox, and the only storage decision it takes is the one it had to: a `Session` protocol with its in-memory and file implementations. Those four exceptions (the session protocol, read-only batch concurrency, transient-fault retry and the delegate slip) are documented in `docs/DESIGN.md` and `AGENTS.md`; nothing else is decided for you.
+Independent packages or your own code fill these positions. The kernel embeds no orchestration and no sandbox, and the only storage decision it takes is the one it had to: a `Session` protocol with its in-memory and file implementations. The exceptions it does take — the session protocol, read-only batch concurrency, transient-fault retry and the delegate slip — are listed in `AGENTS.md` and the usage guide; nothing else is decided for you.
 
 Libraries on the same track differ in temperament, and picking the wrong direction means fighting it forever. rig-core describes itself as opinionated: provider abstractions and vector retrieval live in the crate, derive macros come on by default, roughly 108k lines of Rust in the crate, and that release requires Rust 1.97.1 (all figures from public crates.io metadata for 0.47.2). ratom is the opposite: 22k lines under `src/`, MSRV pinned at 1.88, one OpenAI-compatible SSE and one ReAct loop by default. If you want providers, retrieval and orchestration abstracted for you, take the former. If you want those positions left open for you to fill, and the whole thing to fit inside a host process or a browser, take ratom.
 
