@@ -84,7 +84,7 @@ pub use session::{
     WindowState,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use session_fs::{FileSession, FileSessionStore};
+pub use session_fs::{FileSession, FileSessionStore, SessionEntry};
 #[cfg(not(target_arch = "wasm32"))]
 pub use skill::fs::FsSkillRegistry;
 pub use skill::{

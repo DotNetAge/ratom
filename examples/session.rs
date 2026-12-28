@@ -35,6 +35,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )?,
     };
 
+    // 界面上的名字：只在还没起名时设一次；改名用同一个方法，传 None 即清除。
+    if session.title().is_none() {
+        session.set_title(Some("会话示例".into()))?;
+    }
+
     let has_system = session
         .load()?
         .first()

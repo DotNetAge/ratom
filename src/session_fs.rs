@@ -1,7 +1,7 @@
 //! 文件会话：`Session` 的落盘实现。
 //!
 //! 一个目录就是一组会话，文件名即会话 id：`<id>.jsonl` 存事件流，
-//! `<id>.usage.jsonl` 存用量旁路。记录形状见 `docs/DESIGN-SESSION.md` §4。
+//! `<id>.usage.jsonl` 存用量旁路，`<id>.title` 存界面标题。记录形状见 `AGENTS.md` 会话段与本文件契约测试。
 //!
 //! 两个目录不是同一个，不要混用：
 //!
@@ -38,6 +38,15 @@ use crate::session::{
 #[derive(Clone, Debug)]
 pub struct FileSessionStore {
     root: PathBuf,
+}
+
+/// 列表页的一条：会话 id 与标题。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionEntry {
+    /// 会话 id。
+    pub id: SessionId,
+    /// 用户起的名字；没起过为 `None`。
+    pub title: Option<String>,
 }
 
 impl Default for FileSessionStore {
@@ -128,6 +137,19 @@ impl FileSessionStore {
     /// 最近一条：id 以毫秒时间戳开头，按 id 排序即毫秒级创建顺序。
     pub fn latest(&self) -> Result<Option<SessionId>, Error> {
         Ok(self.list()?.pop())
+    }
+
+    /// 列表页要的东西：每条会话的 id 与标题。
+    ///
+    /// 只读 `<id>.title` 旁路小文件，不读会话正文——成本与会话长度无关。
+    pub fn catalog(&self) -> Result<Vec<SessionEntry>, Error> {
+        let ids = self.list()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let title = read_title(&self.session_path(&id));
+            out.push(SessionEntry { id, title });
+        }
+        Ok(out)
     }
 
     /// 子会话列表：扫各文件首行的 `x.parent`，父侧不存子列表。
@@ -346,6 +368,7 @@ impl FileSession {
         if let Some(origin) = origin {
             state.set_origin(origin);
         }
+        state.set_title(read_title(&path));
         Ok(Self {
             id,
             path,
@@ -532,6 +555,22 @@ impl Session for FileSession {
         &mut self.state
     }
 
+    /// 标题落进旁路小文件（`<id>.title`）：列表页只读它，不必把会话读回内存。
+    ///
+    /// 清除即写入空文件，读回为 `None`；会话正文一行不动。
+    fn set_title(&mut self, title: Option<String>) -> Result<(), Error> {
+        let clean = crate::session::normalize_title(title);
+        let text = clean.as_deref().unwrap_or_default();
+        if let Some(dir) = self.path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            fs::create_dir_all(dir).map_err(|e| Error::State(format!("创建会话目录失败: {e}")))?;
+        }
+        write_atomic(&title_path(&self.path), &format!("{text}\n"), self.fsync)?;
+        self.state.set_title(clean);
+        Ok(())
+    }
+
     fn append(&mut self, msg: &Message) -> Result<(), Error> {
         self.ensure_open()?;
         let seq = self.messages.len() as u64;
@@ -666,6 +705,19 @@ fn read_records(path: &Path) -> Result<(Vec<Value>, Option<u64>), Error> {
 
 fn usage_path(session: &Path) -> PathBuf {
     session.with_extension("usage.jsonl")
+}
+
+fn title_path(session: &Path) -> PathBuf {
+    session.with_extension("title")
+}
+
+/// 读标题旁路：文件不存在、读不出、非 UTF-8 或只有空白，一律 `None`。
+///
+/// 旁路损坏只降级、不能让会话读不回来（§6.2 对旁路的一般规则）。
+fn read_title(session: &Path) -> Option<String> {
+    let text = fs::read_to_string(title_path(session)).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 /// 落盘前清掉思考内容：`reasoning` 只是给人看的过程，不进档案。

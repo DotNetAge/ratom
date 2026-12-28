@@ -1,6 +1,6 @@
 //! 文件会话参考实现与契约：单一 JSONL 事件流 + 旁路用量台账。
 //!
-//! 记录形状按 `docs/DESIGN-SESSION.md` §4：`open` 首行、`msg` 一行一条已提交消息、
+//! 记录形状（本文件即契约）：`open` 首行、`msg` 一行一条已提交消息、
 //! `base` 是视图游标（最后一条生效）、`fork` 由父线声明派生。不认识的 `t` 一律忽略，
 //! 因此 `ref` 这类宿主扩展记录不会破坏读取。
 //!
@@ -17,8 +17,8 @@ use futures::stream;
 #[cfg(feature = "tools")]
 use ratom::ToolCallDelta;
 use ratom::{
-    Agent, ChatRequest, Chunk, FileSessionStore, Identity, Llm, LlmError, LlmStream, Message,
-    RefMode, RefNode, RefStatus, RunCx, Session, SessionId, TurnStart, Usage, WindowState,
+    Agent, ChatRequest, Chunk, FileSessionStore, Identity, Llm, LlmError, LlmStream, MemorySession,
+    Message, RefMode, RefNode, RefStatus, RunCx, Session, SessionId, TurnStart, Usage, WindowState,
 };
 #[cfg(feature = "tools")]
 use serde_json::json;
@@ -823,6 +823,118 @@ async fn ref_renders_inside_the_view_and_is_ignored_before_base() -> Result<(), 
         "[已失败] 以下 1 条消息已折叠，原文在子会话 child-c 第 3..4 条。"
     );
     assert_eq!(texts[3], "问三");
+
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn title_is_metadata_beside_the_log() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("title"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    assert_eq!(session.title(), None);
+    let id = session.id().as_str().to_string();
+    let path = session.path().to_path_buf();
+    let body_before = fs::read_to_string(&path)?;
+
+    session.set_title(Some("会话重构".into()))?;
+    assert_eq!(session.title(), Some("会话重构"));
+    // 标题走旁路：进不了事件流，正文一行不动
+    assert!(!fs::read_to_string(&path)?.contains("会话重构"));
+    assert!(store.root().join(format!("{id}.title")).exists());
+    assert_eq!(fs::read_to_string(&path)?, body_before);
+
+    // 列表页只读小文件就能拿名字
+    let entries = store.catalog()?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id.as_str(), id.as_str());
+    assert_eq!(entries[0].title.as_deref(), Some("会话重构"));
+
+    // 覆盖后重开读到的是最后一个名字
+    session.set_title(Some("改名了".into()))?;
+    drop(session);
+    let mut reopened = store.open(&id)?;
+    assert_eq!(reopened.title(), Some("改名了"));
+
+    // 空白归一为清除，重开也是没有
+    reopened.set_title(Some("   ".into()))?;
+    assert_eq!(reopened.title(), None);
+    drop(reopened);
+    let again = store.open(&id)?;
+    assert_eq!(again.title(), None);
+    assert_eq!(store.catalog()?[0].title, None);
+
+    // 全程没碰过会话正文
+    assert_eq!(fs::read_to_string(&path)?, body_before);
+
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn title_outlives_rewind_and_memory_keeps_it_in_state() -> Result<(), Box<dyn Error>> {
+    // 内存会话：标题只是状态槽，不落任何东西
+    let mut mem = MemorySession::new(Identity::Human("u".into()), Identity::Agent("a".into()))?;
+    assert_eq!(mem.title(), None);
+    mem.set_title(Some("临时".into()))?;
+    assert_eq!(mem.title(), Some("临时"));
+    mem.set_title(None)?;
+    assert_eq!(mem.title(), None);
+
+    // 文件会话：回收删轮次，标题不被一起删
+    let store = FileSessionStore::at(tmp_root("title-rewind"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let id = session.id().as_str().to_string();
+    let llm = Scripted::new(vec!["一", "二"]);
+    session.run(Agent::ask("问一").llm(llm.clone())).await?;
+    session.set_title(Some("留着".into()))?;
+    session.run(Agent::ask("问二").llm(llm.clone())).await?;
+
+    let rewind = session.rewind(0)?;
+    assert_eq!(rewind.dropped_turns, 2);
+    assert_eq!(session.title(), Some("留着"));
+    drop(session);
+
+    let mut reopened = store.open(&id)?;
+    assert!(reopened.load()?.is_empty());
+    assert_eq!(reopened.title(), Some("留着"));
+
+    fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn broken_title_sidecar_degrades_to_none() -> Result<(), Box<dyn Error>> {
+    // 旁路损坏只降级：标题读不出来，会话照常打开、照常列举
+    let store = FileSessionStore::at(tmp_root("title-broken"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let id = session.id().as_str().to_string();
+    session
+        .run(Agent::ask("问").llm(Scripted::new(vec!["答"])))
+        .await?;
+    fs::write(session.path().with_extension("title"), [0xff, 0xfe, 0x00])?;
+    drop(session);
+
+    let reopened = store.open(&id)?;
+    assert_eq!(reopened.title(), None);
+    let listed = store.catalog()?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].title, None);
 
     fs::remove_dir_all(store.root())?;
     Ok(())

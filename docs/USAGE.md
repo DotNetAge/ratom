@@ -319,6 +319,7 @@ let out = session.run(Agent::ask("那 tests 呢")).await?;   // 接着上一轮
 - `MemorySession`：进程内，跑完即弃；`run()` 的默认载体。
 - 要落盘用 `FileSession`（库内，native）：`FileSessionStore::default()` 落在 `<cwd>/.agents/sessions`，每个会话一个 JSONL 加一个 `usage.jsonl` 旁路；`base` / `fork` / 回收 / 用量旁路 / 委派兑现的可执行契约见 [../tests/file_session.rs](../tests/file_session.rs)，`../examples/session.rs` 是最短用法。
 - `session.status()` 给界面看会话此刻在哪：`Idle` / `Running` / `Stopped(StopReason)` / `Cancelled` / `Failed(原因)`。运行期事实，不落盘，重开一律 `Idle`。
+- `session.title()` / `session.set_title(Some("重构方案".into()))?` 是界面标识：内存会话只是一个字段，`FileSession` 写 `<id>.title` 旁路；列表页用 `FileSessionStore::catalog()` 一次取全 `id` 与名字，不用开会话。`None` 或空白即清除；标题永不进上下文，回收与压缩也不动它。
 - 宿主也可自己实现 `Session`（远程、加密、共享存储），内核不知道差别。
 
 ## 十一、停下来问人

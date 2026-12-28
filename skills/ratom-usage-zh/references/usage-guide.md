@@ -336,6 +336,7 @@ let out = session.run(Agent::ask("那 tests 呢")).await?;   // 接着上一轮
 
 - `MemorySession`：进程内，跑完即弃；`run()` 的默认载体。
 - `FileSession`（native only）随库出厂：`FileSessionStore::default()` 把档案放在 `<cwd>/.agents/sessions`，每会话一个 JSONL 加一个 `usage.jsonl` 旁路；`base`、`fork`、回收、用量旁路与委派兑现的可执行契约在 `tests/file_session.rs`，最短用法见第十九节 19.2。
+- `session.title()` / `session.set_title(Some("重构方案".into()))?` 是界面上的名字；`FileSession` 存进 `<id>.title` 旁路，`FileSessionStore::catalog()` 不开任何正文就能列 id + 名字。`None` 或空白即清除，永不进请求。
 - `session.status()` 回答「这条会话现在怎么样」：`Idle` / `Running` / `Stopped(StopReason)` / `Cancelled` / `Failed(原因)`。它是运行期事实，不落盘——重开一律 `Idle`。
 - 三件容易混的操作：
 

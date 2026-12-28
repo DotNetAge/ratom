@@ -101,6 +101,8 @@ let mut session = match store.latest()? {
 let out = session.run(Agent::ask("What files are in the current directory?")).await?;
 ```
 
+`session.set_title(Some("重构方案".into()))?` names the thread for the UI: the name rides in a `<id>.title` sidecar next to the log and never reaches the model.
+
 `MemorySession` is the in-process variant; `FileSessionStore` (native) writes one JSONL per session under `<cwd>/.agents/sessions`, with the format and recovery rules documented in the [usage guide](docs/USAGE.md). Both are plain `Session` implementations — a remote, encrypted or shared store is yours to add, and the kernel cannot tell the difference.
 
 A turn that failed or stopped to ask the user is not committed: the files hold only turns the model actually finished. Events stay a live stream inside the run and are deliberately not a second copy of the history.

@@ -153,6 +153,7 @@ Normal turn order: streaming deltas → `thinking_done` → `token_usage` → `m
 - Strip `reasoning` when persisting (or set `.echo_reasoning(false)` globally), otherwise strict endpoints reject the echoed `reasoning_content`.
 - The `Err` value is a `Failure`, whose context is in `Failure::messages()`; it is the same snapshot as the `complete` event and must be persisted too.
 - `system` never enters the session (rebuilt by the host each turn); the session holds only user / assistant / tool.
+- `session.title()` / `set_title(Some("重构方案".into()))` is the label the UI shows: a state-slot field on `MemorySession`, a `<id>.title` sidecar on `FileSession` (`FileSessionStore::catalog()` lists id + title without opening logs). `None` or blank clears it; it never reaches the model, and rewind/compaction leave it alone.
 - `session.status()` tells the UI where the session stands: `Idle` / `Running` / `Stopped(StopReason)` / `Cancelled` / `Failed(reason)`. It is a runtime fact and is **never written to disk** — a reopened session is always `Idle`. Shortest `FileSession` program: `references/usage-guide.md` 19.2.
 
 Ask-a-human path: `stop(tool_loop)` → `tool_exec_start` → `needs_input` → `complete` → `stop(needs_input)`. Delegation has the same shape with `delegated` and `stop(delegated)` in place of `needs_input`. Neither emits `tool_exec_end` or `loop_end`. Error/abort/iteration exhaustion: `complete` → `abort` hook (LIFO, no events) → `stop(error|max_iterations|finished)`.

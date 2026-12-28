@@ -101,6 +101,8 @@ let mut session = match store.latest()? {
 let out = session.run(Agent::ask("当前目录下有哪些文件？")).await?;
 ```
 
+`session.set_title(Some("重构方案".into()))?` 给这条会话起个界面上的名字：名字落在日志旁的 `<id>.title` 小文件里，永不进模型上下文。
+
 `MemorySession` 是进程内版本；`FileSessionStore`（native）在 `<cwd>/.agents/sessions` 下每个会话写一个 JSONL，格式与恢复规则见[使用指南](docs/USAGE.md)。两者都只是 `Session` 的一种实现——远程、加密、共享存储由你补，内核分不出差别。
 
 失败或停下来问人的那一轮不会提交：文件里只有模型真正答完的轮次。事件是运行期动态流，刻意不做历史的第二份副本。

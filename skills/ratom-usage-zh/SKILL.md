@@ -152,6 +152,7 @@ impl Llm for FixedLlm {
 - 落盘清空 `reasoning`（或全局设 `.echo_reasoning(false)`），否则严格端点拒绝回传的 `reasoning_content`。
 - `Err` 返回的是 `Failure`，上下文在 `Failure::messages()`；与 `complete` 事件同一份快照，同样要落盘。
 - `system` 不入会话（每轮由宿主重建），会话里只有 user / assistant / tool。
+- `session.title()` / `set_title(Some("重构方案".into()))` 是界面上的名字：内存会话是一个状态槽字段，`FileSession` 写 `<id>.title` 旁路（`FileSessionStore::catalog()` 不开正文就能列 id + 名字）。`None` 或空白即清除；永不进上下文，回收与压缩也不动它。
 - `session.status()` 告诉界面会话现在处在哪：`Idle` / `Running` / `Stopped(StopReason)` / `Cancelled` / `Failed(原因)`。它是运行期事实，**不落盘**——重开一律 `Idle`。`FileSession` 最短程序见 `references/usage-guide.md` 19.2。
 
 问人路径：`stop(tool_loop)` → `tool_exec_start` → `needs_input` → `complete` → `stop(needs_input)`；委派同形，把 `needs_input` 换成 `delegated`、终局换成 `stop(delegated)`。两条都不发 `tool_exec_end` 与 `loop_end`。错误/中止/轮数耗尽：`complete` → `abort` 钩子（LIFO，无事件）→ `stop(error|max_iterations|finished)`。

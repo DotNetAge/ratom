@@ -341,6 +341,7 @@ pub struct SessionState {
     pressure_at: f32,
     cancel: Cancel,
     status: SessionStatus,
+    title: Option<String>,
 }
 
 impl fmt::Debug for SessionState {
@@ -354,6 +355,7 @@ impl fmt::Debug for SessionState {
             .field("context_limit", &self.context_limit)
             .field("pressure_at", &self.pressure_at)
             .field("status", &self.status)
+            .field("title", &self.title)
             .finish()
     }
 }
@@ -372,6 +374,7 @@ impl Default for SessionState {
             pressure_at: DEFAULT_PRESSURE_AT,
             cancel: Cancel::new(),
             status: SessionStatus::Idle,
+            title: None,
         }
     }
 }
@@ -384,6 +387,14 @@ pub const DEFAULT_PRESSURE_AT: f32 = 0.80;
 
 /// 兜底滑动的目标水位：上限的这个比例。
 const FALLBACK_WATERMARK: f32 = 0.50;
+
+/// 标题归一：首尾空白不入档案，纯空白即清除。内存与落盘两侧共用同一条规则。
+pub(crate) fn normalize_title(title: Option<String>) -> Option<String> {
+    title.and_then(|t| {
+        let t = t.trim();
+        (!t.is_empty()).then(|| t.to_owned())
+    })
+}
 
 impl SessionState {
     /// 装一个上下文策略。
@@ -480,6 +491,16 @@ impl SessionState {
     /// 声明子会话的来处（fork 与恢复时用）。
     pub fn set_origin(&mut self, origin: Origin) {
         self.origin = Some(origin);
+    }
+
+    /// 界面用来标识这条会话的标题；`None` 表示还没起名。
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// 改标题：空白归一为 `None`（清除）。只动状态槽，落盘归实现方。
+    pub fn set_title(&mut self, title: Option<String>) {
+        self.title = normalize_title(title);
     }
 
     /// 直接设定视图（宿主滑动、测试与恢复用）。`base` 必须是自洽起点，否则下一次
@@ -649,6 +670,19 @@ pub trait Session: Send {
     /// 默认实现读状态槽，存储实现不必覆写。
     fn status(&self) -> &SessionStatus {
         self.state().status()
+    }
+
+    /// 界面用来标识这条会话的标题；`None` 表示还没起名。
+    ///
+    /// 它是元数据，不是上下文：发给模型的请求里永不出现。
+    fn title(&self) -> Option<&str> {
+        self.state().title()
+    }
+
+    /// 改标题；`None` 或空白表示清除。默认只改状态槽，落盘实现在这里写存储。
+    fn set_title(&mut self, title: Option<String>) -> Result<(), Error> {
+        self.state_mut().set_title(title);
+        Ok(())
     }
 
     /// 驱动状态槽（读）。

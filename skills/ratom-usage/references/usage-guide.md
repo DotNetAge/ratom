@@ -336,6 +336,7 @@ An implementation writes seven members: `id` / `sponsor` / `responder` / `worksp
 
 - `MemorySession`: in-process, discarded once the run ends; the default carrier of `run()`.
 - `FileSession` (native only) ships in the crate: `FileSessionStore::default()` archives under `<cwd>/.agents/sessions`, one JSONL per session plus a `usage.jsonl` sidecar; the executable contract for `base`, `fork`, rewind, the usage sidecar and delegation fulfillment is `tests/file_session.rs`, and section 19.2 shows the shortest usage.
+- `session.title()` / `session.set_title(Some("重构方案".into()))?` names the thread for the UI; `FileSession` keeps it in a `<id>.title` sidecar and `FileSessionStore::catalog()` lists id + title without opening any log. `None` or blank clears it, and it never enters the request.
 - `session.status()` answers "where is this session right now": `Idle` / `Running` / `Stopped(StopReason)` / `Cancelled` / `Failed(reason)`. It is a runtime fact and is never written to disk — a reopened session is `Idle`.
 - Three operations that are easy to confuse:
 
