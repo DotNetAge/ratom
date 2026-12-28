@@ -209,9 +209,7 @@ impl Tool for LsTool {
             out.push('\n');
         }
         if truncated {
-            out.push_str(&format!(
-                "{}",
-                pick(
+            out.push_str(pick(
                     cx.lang(),
                     &format!(
                         "[已截断：输出超过 {max_chars} 字符上限，请缩小范围（指定子目录或关闭 recursive）]\n"
@@ -219,16 +217,12 @@ impl Tool for LsTool {
                     &format!(
                         "[truncated: output exceeded the {max_chars}-character limit; narrow it (pick a subdirectory or turn off recursive)]\n"
                     ),
-                )
-            ));
+                ));
         }
-        out.push_str(&format!(
-            "{}",
-            pick(
-                cx.lang(),
-                &format!("[共 {total} 项]"),
-                &format!("[{total} {}]", en_plural(total, "entry", "entries")),
-            )
+        out.push_str(pick(
+            cx.lang(),
+            &format!("[共 {total} 项]"),
+            &format!("[{total} {}]", en_plural(total, "entry", "entries")),
         ));
         Ok(ToolResult::text(out))
     }

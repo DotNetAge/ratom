@@ -458,37 +458,28 @@ impl Tool for GrepTool {
             out.push('\n');
         }
         match mode {
-            "files_with_matches" => out.push_str(&format!(
-                "{}",
-                pick(
-                    cx.lang(),
-                    &format!("[命中 {shown} 个文件]"),
-                    &format!("[{shown} {} matched]", en_plural(shown, "file", "files")),
-                )
+            "files_with_matches" => out.push_str(pick(
+                cx.lang(),
+                &format!("[命中 {shown} 个文件]"),
+                &format!("[{shown} {} matched]", en_plural(shown, "file", "files")),
             )),
-            "count" => out.push_str(&format!(
-                "{}",
-                pick(
-                    cx.lang(),
-                    &format!("[命中 {shown} 个文件，共 {total_matches} 处]"),
-                    &format!(
-                        "[{shown} {} matched, {total_matches} {} in total]",
-                        en_plural(shown, "file", "files"),
-                        en_plural(total_matches, "hit", "hits")
-                    ),
-                )
+            "count" => out.push_str(pick(
+                cx.lang(),
+                &format!("[命中 {shown} 个文件，共 {total_matches} 处]"),
+                &format!(
+                    "[{shown} {} matched, {total_matches} {} in total]",
+                    en_plural(shown, "file", "files"),
+                    en_plural(total_matches, "hit", "hits")
+                ),
             )),
-            _ => out.push_str(&format!(
-                "{}",
-                pick(
-                    cx.lang(),
-                    &format!("[命中 {shown} 处，来自 {files_shown} 个文件]"),
-                    &format!(
-                        "[{shown} {} from {files_shown} {}]",
-                        en_plural(shown, "hit", "hits"),
-                        en_plural(files_shown, "file", "files")
-                    ),
-                )
+            _ => out.push_str(pick(
+                cx.lang(),
+                &format!("[命中 {shown} 处，来自 {files_shown} 个文件]"),
+                &format!(
+                    "[{shown} {} from {files_shown} {}]",
+                    en_plural(shown, "hit", "hits"),
+                    en_plural(files_shown, "file", "files")
+                ),
             )),
         }
         if has_more {
@@ -498,29 +489,24 @@ impl Tool for GrepTool {
                 (Lang::En, true) => en_plural(shown, "hit", "hits"),
                 (Lang::En, false) => en_plural(shown, "file", "files"),
             };
-            out.push_str(&format!(
-                "{}",
-                pick(
-                    cx.lang(),
-                    &format!(
-                        "\n[仅显示第 {}-{} {unit}；还有更多，用 offset={} 继续]",
-                        offset + 1,
-                        offset + shown,
-                        offset + shown
-                    ),
-                    &format!(
-                        "\n[showing {}-{} of {unit}; more remain, continue with offset={}]",
-                        offset + 1,
-                        offset + shown,
-                        offset + shown
-                    ),
-                )
+            out.push_str(pick(
+                cx.lang(),
+                &format!(
+                    "\n[仅显示第 {}-{} {unit}；还有更多，用 offset={} 继续]",
+                    offset + 1,
+                    offset + shown,
+                    offset + shown
+                ),
+                &format!(
+                    "\n[showing {}-{} of {unit}; more remain, continue with offset={}]",
+                    offset + 1,
+                    offset + shown,
+                    offset + shown
+                ),
             ));
         }
         if truncated_chars {
-            out.push_str(&format!(
-                "{}",
-                pick(
+            out.push_str(pick(
                     cx.lang(),
                     &format!(
                         "\n[已截断：输出超过 {max_chars} 字符上限，请用 include/exclude 或 head_limit 缩小范围]"
@@ -528,30 +514,23 @@ impl Tool for GrepTool {
                     &format!(
                         "\n[truncated: output exceeded the {max_chars}-character limit; narrow it with include/exclude or head_limit]"
                     ),
-                )
-            ));
+                ));
         }
         if timed_out {
-            out.push_str(&format!(
-                "{}",
-                pick(
-                    cx.lang(),
-                    &format!("\n[未搜完：超过 {}s，结果不完整]", timeout.as_secs()),
-                    &format!(
-                        "\n[search incomplete: exceeded {} s, results are partial]",
-                        timeout.as_secs()
-                    ),
-                )
+            out.push_str(pick(
+                cx.lang(),
+                &format!("\n[未搜完：超过 {}s，结果不完整]", timeout.as_secs()),
+                &format!(
+                    "\n[search incomplete: exceeded {} s, results are partial]",
+                    timeout.as_secs()
+                ),
             ));
         }
         if skipped_large > 0 {
-            out.push_str(&format!(
-                "{}",
-                pick(
-                    cx.lang(),
-                    &format!("\n[跳过 {skipped_large} 个超大文件]"),
-                    &format!("\n[skipped {skipped_large} oversized files]"),
-                )
+            out.push_str(pick(
+                cx.lang(),
+                &format!("\n[跳过 {skipped_large} 个超大文件]"),
+                &format!("\n[skipped {skipped_large} oversized files]"),
             ));
         }
         Ok(ToolResult::text(out))

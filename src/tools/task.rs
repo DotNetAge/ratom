@@ -328,7 +328,7 @@ impl Tool for TaskListTool {
                 if let Some(active) = &item.active_form
                     && item.status == TaskStatus::InProgress
                 {
-                    out.push_str(&pick(
+                    out.push_str(pick(
                         cx.lang(),
                         &format!("（{active}）"),
                         &format!(" ({active})"),

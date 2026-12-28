@@ -223,21 +223,16 @@ impl Tool for GlobTool {
             out.push('\n');
             shown += 1;
         }
-        out.push_str(&format!(
-            "{}",
-            pick(
-                cx.lang(),
-                &format!("[共 {total} 个匹配，显示前 {shown} 个]"),
-                &format!(
-                    "[{total} {}, showing the first {shown}]",
-                    en_plural(total, "match", "matches")
-                ),
-            )
+        out.push_str(pick(
+            cx.lang(),
+            &format!("[共 {total} 个匹配，显示前 {shown} 个]"),
+            &format!(
+                "[{total} {}, showing the first {shown}]",
+                en_plural(total, "match", "matches")
+            ),
         ));
         if truncated {
-            out.push_str(&format!(
-                "{}",
-                pick(
+            out.push_str(pick(
                     cx.lang(),
                     &format!(
                         "\n[已截断：输出超过 {max_chars} 字符上限，请缩小搜索目录或调小 head_limit]"
@@ -245,20 +240,16 @@ impl Tool for GlobTool {
                     &format!(
                         "\n[truncated: output exceeded the {max_chars}-character limit; narrow the search directory or lower head_limit]"
                     ),
-                )
-            ));
+                ));
         }
         if timed_out {
-            out.push_str(&format!(
-                "{}",
-                pick(
-                    cx.lang(),
-                    &format!("\n[未搜完：超过 {}s，结果不完整]", timeout.as_secs()),
-                    &format!(
-                        "\n[search incomplete: exceeded {} s, results are partial]",
-                        timeout.as_secs()
-                    ),
-                )
+            out.push_str(pick(
+                cx.lang(),
+                &format!("\n[未搜完：超过 {}s，结果不完整]", timeout.as_secs()),
+                &format!(
+                    "\n[search incomplete: exceeded {} s, results are partial]",
+                    timeout.as_secs()
+                ),
             ));
         }
         Ok(ToolResult::text(out))
