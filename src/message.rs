@@ -62,6 +62,39 @@ pub enum Part {
         /// 内核每轮都要把完整历史复制给模型与快照，共享底层缓冲可让复制只搬指针。
         data: Arc<str>,
     },
+    /// 档案态的图片片段：只存文件路径，**不存 base64**。
+    ///
+    /// 落盘时 `Part::Image` 会把数据溢出到 `<会话目录>/images/<hash>.<ext>` 并把
+    /// 片段改写成它，于是会话文件不再因几张大图膨胀到几十兆；发送前由
+    /// `build_messages` 统一读回成 `Part::Image`，文件已不在就降级成文本占位
+    /// （`[图片已失效: path]`），不阻断对话。
+    ImageFile {
+        /// MIME 类型，如 `image/png`。
+        mime: Arc<str>,
+        /// 视觉细节档位，含义同 `Image`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<Arc<str>>,
+        /// 图片文件的绝对路径。
+        path: Arc<str>,
+    },
+}
+
+impl Part {
+    /// 图片片段的 MIME（两种形态都算）。
+    pub fn image_mime(&self) -> Option<&str> {
+        match self {
+            Part::Image { mime, .. } | Part::ImageFile { mime, .. } => Some(mime),
+            Part::Text { .. } => None,
+        }
+    }
+
+    /// 档案态图片的路径；内联图片与文本返回 `None`。
+    pub fn image_path(&self) -> Option<&str> {
+        match self {
+            Part::ImageFile { path, .. } => Some(path),
+            _ => None,
+        }
+    }
 }
 
 /// 模型发起的一次工具调用。
@@ -256,7 +289,17 @@ pub struct Message {
     /// `role == Tool` 时指向它回应的那次调用。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// 这条消息的真实来源（不是用户写的）：`tool_vision` 表示工具读取的图片以
+    /// 视觉附件形式注入；`None` 表示用户/模型的正常发言。
+    ///
+    /// 它不是上下文的一部分（线格式里没有这个键），只是给宿主的渲染线索：
+    /// 同一句「这是那张图」，用户附的和工具读的，界面上不该长得一样。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Arc<str>>,
 }
+
+/// 消息来源标记：工具读取的图片附件。
+pub const SOURCE_TOOL_VISION: &str = "tool_vision";
 
 impl Message {
     /// 构造 system 消息。
@@ -268,6 +311,7 @@ impl Message {
             refusal: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            source: None,
         }
     }
 
@@ -280,6 +324,7 @@ impl Message {
             refusal: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            source: None,
         }
     }
 
@@ -295,6 +340,7 @@ impl Message {
             refusal: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            source: None,
         }
     }
 
@@ -307,6 +353,7 @@ impl Message {
             refusal: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_string()),
+            source: None,
         }
     }
 
@@ -322,6 +369,7 @@ impl Message {
             refusal: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            source: None,
         }
     }
 
@@ -361,6 +409,7 @@ mod tests {
             refusal: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            source: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(

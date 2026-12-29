@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 
 use crate::error::Error;
 use crate::hook::LoopHook;
-use crate::message::{Message, Usage};
+use crate::message::{Message, Part, Usage};
 use crate::runtime::RunId;
 use crate::session::{
     ContextPolicy, Identity, Origin, Prefix, RefMode, RefNode, RefStatus, Rewind, Session,
@@ -445,6 +445,50 @@ impl FileSession {
         write_new(&self.path, &[open.to_string()], self.fsync)
     }
 
+    /// 落档前的整形：清 `reasoning`、把内联图片溢出到 `images/` 并改写成路径引用。
+    fn argv_strip(&self, msg: &Message) -> Result<Message, Error> {
+        let mut stored = msg.clone();
+        stored.reasoning = None;
+        if !stored
+            .content
+            .iter()
+            .any(|p| matches!(p, Part::Image { .. }))
+        {
+            return Ok(stored);
+        }
+        let dir = self.image_dir();
+        fs::create_dir_all(&dir)
+            .map_err(|e| Error::State(format!("创建图片目录失败 {}: {e}", dir.display())))?;
+        for part in &mut stored.content {
+            let Part::Image { mime, data, detail } = part else {
+                continue;
+            };
+            // 解不出来就原样留在档案里：宁肯文件大一点，也不能写出一份坏图。
+            let Some(bytes) = crate::base64::base64_decode(data) else {
+                continue;
+            };
+            let path = dir.join(format!("{}{}", image_name(&bytes), image_ext(mime)));
+            if !path.exists() {
+                fs::write(&path, &bytes)
+                    .map_err(|e| Error::State(format!("写出图片失败 {}: {e}", path.display())))?;
+            }
+            *part = Part::ImageFile {
+                mime: mime.clone(),
+                detail: detail.clone(),
+                path: path.display().to_string().into(),
+            };
+        }
+        Ok(stored)
+    }
+
+    /// 图片库目录：与档案同级的 `images/`，同一 root 下的会话共享（内容寻址，天然去重）。
+    fn image_dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("images")
+    }
+
     /// 把当前视图游标落成一条 `base` 记录：宿主滑动窗口后调一次，重启才看得见。
     pub fn persist_window(&mut self) -> Result<(), Error> {
         let window = self.state.window();
@@ -574,9 +618,12 @@ impl Session for FileSession {
     fn append(&mut self, msg: &Message) -> Result<(), Error> {
         self.ensure_open()?;
         let seq = self.messages.len() as u64;
-        let line = json!({"t": "msg", "seq": seq, "m": strip(msg)});
+        // 图片溢出成文件、档案只留路径：几张大图就能把会话文件顶到几十兆，
+        // 而它每轮都要被整份复制。内存与磁盘保持同一份形态，回放才知道图在哪。
+        let stored = self.argv_strip(msg)?;
+        let line = json!({"t": "msg", "seq": seq, "m": stored});
         append_line(&self.path, &line.to_string(), self.fsync)?;
-        self.messages.push(msg.clone());
+        self.messages.push(stored);
         Ok(())
     }
 
@@ -721,6 +768,30 @@ fn read_title(session: &Path) -> Option<String> {
 }
 
 /// 落盘前清掉思考内容：`reasoning` 只是给人看的过程，不进档案。
+/// 内容寻址的图片文件名：同图不同会话只存一份。
+///
+/// 用的是一次 SipHash 的 64 位值，碰撞概率可忽略；即便将来换了哈希函数，
+/// 旧档案里记的是完整路径，读仍然成功，只是多存一份。
+fn image_name(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// MIME → 文件扩展名；未知类型存成 `.bin`（读回时 MIME 仍按片段的 `mime` 走）。
+fn image_ext(mime: &str) -> &'static str {
+    match mime.rsplit('/').next().unwrap_or_default() {
+        "png" => ".png",
+        "jpeg" | "jpg" => ".jpg",
+        "webp" => ".webp",
+        "gif" => ".gif",
+        "bmp" => ".bmp",
+        "svg+xml" => ".svg",
+        _ => ".bin",
+    }
+}
+
 fn strip(msg: &Message) -> Message {
     let mut stored = msg.clone();
     stored.reasoning = None;

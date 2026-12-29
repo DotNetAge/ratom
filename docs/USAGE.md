@@ -121,11 +121,13 @@ Message::user("问题");
 Message::assistant("回答");
 Message::tool("call_id", "工具结果");     // 必须与对应 tool_call.id 配对
 Message::images(vec![/* Part::Image */]); // 图片通道：本轮工具产出的图片作为一条 user 消息
+// 落盘时这张图会被换成 `Part::ImageFile { path }`（字节进 `images/`），发请求前再读回来；
+// 文件被删则降级成 `[图片已失效: <path>]` 文本占位，不会让整轮失败。
 ```
 
 - `messages()` 返回 `Arc<[Message]>`，内核与事件共享同一份载荷，克隆不复制消息体。
 - 每次请求前内核会对**副本**做 tool 配对规范化：assistant 后必须紧跟同 id 的 tool 结果，缺结果补 `工具调用未执行: 会话在结果返回前中断`，无出处的 tool 消息丢弃。内核自己的 `messages` 与事件流不被改写。
-- 图片通道上限：单图 10 MiB、长边压到 512，超出压成 JPEG；`read` 读图需 `.with_image_reading(true)`（`Toolkit`）。
+- 图片通道上限：单图 10 MiB、长边压到 512，超出压成 JPEG；`read` 读图需 `.with_image_reading(true)`（`Toolkit`）。工具图片通道追加的那条 user 消息带 `source = ratom::message::SOURCE_TOOL_VISION`，宿主可据此把它和用户贴的图分开处理。
 - `Part::Image { mime, data, detail }` 的 `detail` 是 `image_url.detail`（`auto` / `low` / `high` / `original`），非空才上线格式键；工具结果里的 `ImageData.detail` 会原样带过来。
 - `Message.refusal` 与 `content` 分列：模型拒答时 `content` 可能是空的，正文在 `refusal` 里。判断「是否给了答案」要两个都看。
 - `Usage` 除三个总数外还带 `prompt_tokens_details` / `completion_tokens_details`（缓存命中、缓存写入、音频、图片、文本、推理、推测接受/拒绝）；端点没报时是 `None`，用 `usage.cached_tokens()` / `usage.reasoning_tokens()` 取便捷值。**`None` 不等于 0**：计费侧应按全价算，不要假设「没报就是没缓存」。
@@ -361,7 +363,7 @@ let out = session.run(Agent::ask("那 tests 呢")).await?;   // 接着上一轮
 实现方要写的只有 `id` / `sponsor` / `responder` / `workspace` / `append` / `load` 与一对状态槽（`state` / `state_mut`）；用量账本、轮次、视图、钩子都由状态槽给默认实现。协议上不做批量追加、按区间读取、回滚——那会逼出部分提交，而事务语义正是要避免它。
 
 - `MemorySession`：进程内，跑完即弃；`run()` 的默认载体。
-- 要落盘用 `FileSession`（库内，native）：`FileSessionStore::default()` 落在 `<cwd>/.agents/sessions`，每个会话一个 JSONL 加一个 `usage.jsonl` 旁路；`base` / `fork` / 回收 / 用量旁路 / 委派兑现的可执行契约见 [../tests/file_session.rs](../tests/file_session.rs)，`../examples/session.rs` 是最短用法。
+- 要落盘用 `FileSession`（库内，native）：`FileSessionStore::default()` 落在 `<cwd>/.agents/sessions`，每个会话一个 JSONL 加一个 `usage.jsonl` 旁路，图片字节落在同级的 `images/`（按内容哈希去重、跨会话共享、不随会话删除清理）；`base` / `fork` / 回收 / 用量旁路 / 委派兑现的可执行契约见 [../tests/file_session.rs](../tests/file_session.rs)，`../examples/session.rs` 是最短用法。
 - `session.status()` 给界面看会话此刻在哪：`Idle` / `Running` / `Stopped(StopReason)` / `Cancelled` / `Failed(原因)`。运行期事实，不落盘，重开一律 `Idle`。
 - `session.title()` / `session.set_title(Some("重构方案".into()))?` 是界面标识：内存会话只是一个字段，`FileSession` 写 `<id>.title` 旁路；列表页用 `FileSessionStore::catalog()` 一次取全 `id` 与名字，不用开会话。`None` 或空白即清除；标题永不进上下文，回收与压缩也不动它。
 - 宿主也可自己实现 `Session`（远程、加密、共享存储），内核不知道差别。

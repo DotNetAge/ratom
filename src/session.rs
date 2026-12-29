@@ -22,7 +22,7 @@ use crate::error::{BoxError, Error, Failure};
 use crate::event::{Event, StopReason};
 use crate::hook::LoopHook;
 use crate::lang::Lang;
-use crate::message::{Message, Role, Usage};
+use crate::message::{Message, Part, Role, Usage};
 use crate::runtime::{RunId, new_run_id};
 
 /// 会话标识。
@@ -1136,12 +1136,28 @@ async fn drive_inner(session: &mut dyn Session, agent: Agent) -> Result<Outcome,
     // 宿主自己的订阅者不能因会话接管而丢失：两个 sink 同时挂上，提交先行。
     let host = agent.take_event();
     let agent = agent.inject_run(run.clone(), cancel.clone(), hooks, start);
+    // 宿主附的图片在驱动器手里落成「档案态片段」（只带路径）：它要随首问一起
+    // 被提交，否则回放时看不到当时那张图。请求侧仍由 `build_messages` 读文件内联，
+    // 提交缓冲不参与发送，所以同一张图不会进上下文两遍。
+    let image_parts: Vec<Part> = agent
+        .images_value()
+        .iter()
+        .map(|p| Part::ImageFile {
+            mime: crate::agent::mime_by_ext(p).into(),
+            detail: None,
+            path: p.display().to_string().into(),
+        })
+        .collect();
 
     // 首问不在事件基线里，但它是会话消息线的一部分：由驱动器预置进本轮缓冲，
     // 于是它与本轮其余消息同生共死——问人/出错的那轮照样被丢弃。
     let mut tracker = CommitTracker::new(run.clone(), lang, tail);
     if let Some(q) = agent.question_value() {
-        tracker.preload(Message::user(q.to_string()));
+        let mut msg = Message::user(q.to_string());
+        msg.content.extend(image_parts);
+        tracker.preload(msg);
+    } else if !image_parts.is_empty() {
+        tracker.preload(Message::images(image_parts));
     }
     let tracker = Arc::new(Mutex::new(tracker));
     let sink = {

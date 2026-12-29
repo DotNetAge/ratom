@@ -585,6 +585,11 @@ fn to_wire_message(msg: &Message, echo_reasoning: bool) -> WireMessage {
                             detail: detail.as_deref().map(str::to_string),
                         },
                     }),
+                    // 档案态图片应由 `build_messages` 读回内联；漏到这一层就降级成
+                    // 文本占位——宁少一张图，也不要发一个端点不认的 `image_file` 键。
+                    Part::ImageFile { path, .. } => out.push(WirePart::Text {
+                        text: format!("[图片已失效: {path}]"),
+                    }),
                 }
             }
             Some(WireContent::Parts(out))
@@ -710,6 +715,7 @@ mod tests {
             tool_call_id: Some("call_1".into()),
 
             refusal: None,
+            source: None,
         };
         let bare_user = Message {
             role: Role::User,
@@ -719,6 +725,7 @@ mod tests {
             tool_call_id: None,
 
             refusal: None,
+            source: None,
         };
         let silent_assistant = Message {
             role: Role::Assistant,
@@ -732,6 +739,7 @@ mod tests {
             tool_call_id: None,
 
             refusal: None,
+            source: None,
         };
         let req = ChatRequest {
             model: "m".into(),
@@ -779,6 +787,7 @@ mod tests {
                     tool_call_id: None,
 
                     refusal: None,
+                    source: None,
                 },
                 Message::tool("call_1", "ok"),
             ],
@@ -1172,6 +1181,7 @@ mod tests {
                 tool_calls: vec![],
                 tool_call_id: None,
                 refusal: None,
+                source: None,
             }],
             tools: vec![],
             temperature: 0.0,
@@ -1207,6 +1217,7 @@ mod tests {
                 tool_calls: vec![],
                 tool_call_id: None,
                 refusal: None,
+                source: None,
             }],
             tools: vec![],
             temperature: 0.0,

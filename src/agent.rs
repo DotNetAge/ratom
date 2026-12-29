@@ -199,6 +199,14 @@ impl Agent {
         agent
     }
 
+    /// 宿主附带的图片路径（只读）。
+    ///
+    /// 驱动器用它把同一批图片落成「档案态片段」随首问提交；请求侧仍由
+    /// `build_messages` 读文件并内联发送——两处各建各的形态，互不重复注入。
+    pub(crate) fn images_value(&self) -> &[PathBuf] {
+        &self.images
+    }
+
     fn base() -> Self {
         Self {
             system: None,
@@ -1074,7 +1082,10 @@ fn flush_images(
             detail: img.detail.map(Into::into),
         })
         .collect();
-    append_message(on_event, messages, Message::images(parts));
+    let mut msg = Message::images(parts);
+    // 来源标记：这不是用户贴的图，是工具读出来的。界面据此渲染成工具产出。
+    msg.source = Some(crate::message::SOURCE_TOOL_VISION.into());
+    append_message(on_event, messages, msg);
 }
 
 /// 「停下来问人」的收尾：事件序列与 `Outcome` 构造（`Complete` 与 `Outcome` 共用同一份 `Arc`）。
@@ -1387,6 +1398,8 @@ impl MessageAcc {
             },
             tool_calls,
             tool_call_id: None,
+            // assistant 的正文是模型写的，不是注入物。
+            source: None,
         }
     }
 }
@@ -1421,7 +1434,63 @@ async fn build_messages(cfg: &RunCfg) -> Result<Vec<Message>, Error> {
             _ => messages.push(Message::images(parts)),
         }
     }
-    Ok(messages)
+    // 档案态图片（`Part::ImageFile`）在这里读回内联：整条历史每轮都要发出去，
+    // 读文件是唯一需要 IO 的一步，放在离请求最近的地方；文件没了就降级成占位。
+    resolve_image_files(messages).await
+}
+
+/// 把档案态图片读回内联；读不到（文件被删/权限）换成文本占位，不阻断对话。
+async fn resolve_image_files(messages: Vec<Message>) -> Result<Vec<Message>, Error> {
+    let mut out = Vec::with_capacity(messages.len());
+    for mut msg in messages {
+        if !msg.content.iter().any(|p| p.image_path().is_some()) {
+            out.push(msg);
+            continue;
+        }
+        let mut parts = Vec::with_capacity(msg.content.len());
+        for part in msg.content.drain(..) {
+            match part {
+                Part::ImageFile { mime, detail, path } => match read_image_file(&path).await {
+                    Some(data) => parts.push(Part::Image {
+                        mime,
+                        data: data.into(),
+                        detail,
+                    }),
+                    None => parts.push(Part::Text {
+                        text: format!("[图片已失效: {path}]").into(),
+                    }),
+                },
+                other => parts.push(other),
+            }
+        }
+        msg.content = parts;
+        out.push(msg);
+    }
+    Ok(out)
+}
+
+/// 读一张档案态图片并 base64 编码；读不到或空文件返回 `None`（由调用方降级）。
+async fn read_image_file(path: &str) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let owned = std::path::PathBuf::from(path);
+        tokio::task::spawn_blocking(move || {
+            std::fs::read(&owned)
+                .ok()
+                .filter(|b| !b.is_empty())
+                .map(|bytes| base64_encode(&bytes))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        std::fs::read(path)
+            .ok()
+            .filter(|b| !b.is_empty())
+            .map(|bytes| base64_encode(&bytes))
+    }
 }
 
 /// 读取并编码图片。native 下走阻塞线程池：图片可达数兆，在 async 线程上做
@@ -1463,7 +1532,7 @@ fn parse_args(raw: &str) -> Result<Value, serde_json::Error> {
     serde_json::from_str(trimmed)
 }
 
-fn mime_by_ext(path: &std::path::Path) -> &'static str {
+pub(crate) fn mime_by_ext(path: &std::path::Path) -> &'static str {
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -2496,6 +2565,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 refusal: None,
+                source: None,
             },
         ];
         Agent::ask("当前问题")
@@ -2550,6 +2620,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 refusal: None,
+                source: None,
             },
         ];
         Agent::resume(history)
@@ -2617,6 +2688,7 @@ mod tests {
                 .collect(),
             tool_call_id: None,
             refusal: None,
+            source: None,
         }
     }
 
@@ -3946,6 +4018,13 @@ mod tests {
             }),
             "图片消息必须经 MessageAppended 广播"
         );
+        // 来源标记：工具读出来的图不是用户贴的图，宿主据此换一种渲染。
+        assert!(
+            appended
+                .iter()
+                .any(|m| { m.source.as_deref() == Some(crate::message::SOURCE_TOOL_VISION) }),
+            "工具图片消息必须带 tool_vision 来源标记: {appended:?}"
+        );
         // 下一轮请求已带上图片消息（在 tool 结果之后）
         let reqs = mock.requests();
         let second = &reqs[1].messages;
@@ -4334,6 +4413,7 @@ mod tests {
                 }],
                 tool_call_id: None,
                 refusal: None,
+                source: None,
             },
             Message::tool("c1", "文本"),
             Message::images(vec![Part::Image {

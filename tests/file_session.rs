@@ -49,6 +49,10 @@ impl Scripted {
         self
     }
 
+    fn requests(&self) -> Vec<Vec<Message>> {
+        self.seen.lock().unwrap().clone()
+    }
+
     fn last_request(&self) -> Vec<Message> {
         self.seen
             .lock()
@@ -944,5 +948,210 @@ async fn broken_title_sidecar_degrades_to_none() -> Result<(), Box<dyn Error>> {
     assert_eq!(listed[0].title, None);
 
     fs::remove_dir_all(store.root())?;
+    Ok(())
+}
+
+// ─────────────────────────── 图片：档案只存路径 ───────────────────────────
+/// 测试侧的最小 base64 编码（内核那份不对外暴露，这里不引入依赖自己算）。
+fn top_level_b64(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+use ratom::{Part, Role};
+
+fn tiny_png() -> Vec<u8> {
+    // 1x1 透明 PNG，够真实也够小。
+    const B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let mut out = Vec::new();
+    let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for ch in B64.bytes() {
+        if ch == b'=' {
+            break;
+        }
+        let Some(v) = table.iter().position(|c| *c == ch) else {
+            continue;
+        };
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn inline_images_spill_into_files_on_append() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("images-spill"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let path = session.path().to_path_buf();
+    let png = tiny_png();
+    let b64 = top_level_b64(&png);
+    session.append(&Message::images(vec![Part::Image {
+        mime: "image/png".into(),
+        data: b64.clone().into(),
+        detail: Some("high".into()),
+    }]))?;
+
+    let text = fs::read_to_string(&path)?;
+    assert!(
+        !text.contains(b64.as_str()),
+        "档案不得存 base64，否则会话文件会被图片撑爆: {text}"
+    );
+    assert!(text.contains("\"image_file\""), "应改写成路径引用: {text}");
+
+    // 图片文件落在与档案同级的 images/ 里，内容就是那份字节
+    let images = path.parent().unwrap().join("images");
+    let files: Vec<_> = fs::read_dir(&images)?.filter_map(Result::ok).collect();
+    assert_eq!(files.len(), 1, "一张图一个文件");
+    let body = fs::read(files[0].path())?;
+    assert_eq!(body, png, "落盘的必须逐字节等于原文");
+
+    // 重新打开：内存里也是路径形态（内存与磁盘同一份形态）
+    let mut reopened = store.open(session.id().as_str())?;
+    let history = reopened.load()?;
+    assert!(matches!(
+        &history[0].content[0],
+        Part::ImageFile { mime, detail, .. }
+            if mime.as_ref() == "image/png" && detail.as_deref() == Some("high")
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_files_are_resolved_before_the_request() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("images-resolve"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let dir = tmp_root("images-resolve-src");
+    fs::create_dir_all(&dir)?;
+    let src = dir.join("dot.png");
+    fs::write(&src, tiny_png())?;
+    session.append(&Message::images(vec![Part::ImageFile {
+        mime: "image/png".into(),
+        detail: None,
+        path: src.display().to_string().into(),
+    }]))?;
+
+    // 「原封不动重发一次」＝ 不带新问题、只带历史续跑
+    let llm = Scripted::new(vec!["收到"]);
+    session
+        .run(Agent::resume(Vec::<Message>::new()).llm(llm.clone()))
+        .await?;
+
+    let sent = llm.last_request();
+    let base64 = match &sent[0].content[0] {
+        Part::Image { mime, data, .. } => {
+            assert_eq!(mime.as_ref(), "image/png");
+            data.to_string()
+        }
+        other => panic!("发送前必须读回内联，得到 {other:?}"),
+    };
+    assert!(!base64.is_empty(), "读回的图片不得为空");
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_image_file_degrades_to_a_text_placeholder() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("images-missing"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let missing = std::env::temp_dir().join("ratom-not-here.png");
+    let _ = fs::remove_file(&missing);
+    session.append(&Message::images(vec![Part::ImageFile {
+        mime: "image/png".into(),
+        detail: None,
+        path: missing.display().to_string().into(),
+    }]))?;
+
+    let llm = Scripted::new(vec!["看到了占位"]);
+    session
+        .run(Agent::resume(Vec::<Message>::new()).llm(llm.clone()))
+        .await?;
+    let sent = llm.last_request();
+    let plain = sent[0].text();
+    assert!(
+        plain.contains("[图片已失效") && plain.contains("ratom-not-here.png"),
+        "文件没了要降级成占位而不是报错: {plain}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn attached_user_image_is_committed_as_a_path_reference() -> Result<(), Box<dyn Error>> {
+    let store = FileSessionStore::at(tmp_root("images-attach"));
+    let mut session = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let dir = tmp_root("images-attach-src");
+    fs::create_dir_all(&dir)?;
+    let src = dir.join("ask.png");
+    fs::write(&src, tiny_png())?;
+
+    let llm = Scripted::new(vec!["这图不错"]);
+    session
+        .run(Agent::ask("看这张").image(src.clone()).llm(llm.clone()))
+        .await?;
+
+    let path = session.path().to_path_buf();
+    let text = fs::read_to_string(&path)?;
+    assert!(
+        text.contains(&src.display().to_string()),
+        "附件的图要随首问落档（路径引用），追问时才不用重新附着: {text}"
+    );
+    assert!(
+        !text.contains("iVBORw0KGgo"),
+        "附件图同样不落 base64: {text}"
+    );
+
+    // 首次请求里图片与问题同一条消息
+    let first = llm.requests().first().cloned().unwrap_or_default();
+    let user = first.iter().find(|m| m.role == Role::User).unwrap();
+    assert!(
+        user.content
+            .iter()
+            .any(|p| p.image_mime() == Some("image/png"))
+    );
     Ok(())
 }
