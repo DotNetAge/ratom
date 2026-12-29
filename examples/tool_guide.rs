@@ -170,6 +170,7 @@ impl ScriptedLlm {
                     prompt_tokens: 10,
                     completion_tokens: 5,
                     total_tokens: 15,
+                    ..Usage::default()
                 }),
             },
         ]);
@@ -181,6 +182,7 @@ impl ScriptedLlm {
                     prompt_tokens: 20,
                     completion_tokens: 4,
                     total_tokens: 24,
+                    ..Usage::default()
                 }),
             },
         ]);

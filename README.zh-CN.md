@@ -41,6 +41,8 @@ $ ratom "src/ 里哪些文件提到了 TODO？"
 10. Agent First：使用、工具开发、钩子开发三套技能随仓库提供，中英双语
 11. 对话自己会留下来：`Session` 驱动运行，只提交成功的轮次，库内自带内存与 JSONL 文件两种实现
 12. 活可以派出去：工具能上交一份委派单据，由宿主调度与兑现，内核不代跑第二个 Agent
+13. 工具输出看得见：执行中的工具可推送 `ToolOutputDelta` 事件，长命令的进度实时呈现，而模型收到的仍是完整的一段结果
+14. OpenAI 线格式补齐：19 个类型化请求参数（`tool_choice`、`response_format`、`reasoning_effort`、`service_tier` 等）、`image_url.detail`、拒答与正文分列、token 用量细到缓存命中/缓存写入/推理/音频/图片
 
 ## 安全
 
@@ -55,7 +57,7 @@ $ ratom "src/ 里哪些文件提到了 TODO？"
 
 ```toml
 [dependencies]
-ratom = "0.2.2"
+ratom = "0.3.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # 仅宿主自己的 main 需要
 ```
 
@@ -234,7 +236,7 @@ cargo binstall ratom   # 预编译二进制，装进 ~/.cargo/bin
 
 ## 状态
 
-当前版本 `0.2.2`，已发布至 [crates.io](https://crates.io/crates/ratom)，API 文档见 [docs.rs](https://docs.rs/ratom)。API 仍在收敛，破坏性变更以 `feat!` 提交标注。
+当前版本 `0.3.0`，已发布至 [crates.io](https://crates.io/crates/ratom)，API 文档见 [docs.rs](https://docs.rs/ratom)。API 仍在收敛，破坏性变更以 `feat!` 提交标注。
 
 欢迎贡献；小修之外的改动请先开 issue 讨论。
 

@@ -25,6 +25,7 @@ use crate::context::RunCx;
 use crate::error::BoxError;
 use crate::input::ExternalInputRequest;
 use crate::lang::{Lang, en_plural, pick};
+use crate::output::OutputSink;
 use crate::tool::{Tool, ToolResult};
 use crate::tools::error::{self, BASH_MAX_TIMEOUT_SECS};
 use crate::tools::path::WorkDir;
@@ -383,13 +384,15 @@ impl Tool for Bash {
         // 边读边计数：超过上限的字节直接丢弃，绝不把整段输出留在内存里。
         // 三条流并行推进，且都不依赖「管道 EOF」与「SIGCHLD 事件投递」这两个外部信号：
         // 读取靠短超时轮询检查退出标志，等待靠 try_wait 轮询。
+        let sink_out = cx.output().cloned();
+        let sink_err = cx.output().cloned();
         let fut = {
             let exited = exited.clone();
             let stop = stop.clone();
             async move {
                 tokio::join!(
-                    read_capped(stdout, &exited, &stop),
-                    read_capped(stderr, &exited, &stop),
+                    read_capped_into(stdout, &exited, &stop, sink_out.as_ref(), ""),
+                    read_capped_into(stderr, &exited, &stop, sink_err.as_ref(), "stderr"),
                     wait_poll(&mut child, &exited, &stop)
                 )
             }
@@ -508,12 +511,35 @@ async fn wait_poll(
 ///
 /// 收尾条件有四个，任一满足即停：管道 EOF、读错误、`exited` 置位后超过 [`DRAIN_GRACE`]、
 /// 超时置位（`stop`）——超时时已读到的部分照常返回。
+#[cfg(test)]
 async fn read_capped<R>(reader: Option<R>, exited: &AtomicBool, stop: &AtomicBool) -> (Vec<u8>, u64)
+where
+    R: AsyncRead + Unpin,
+{
+    read_capped_into(reader, exited, stop, None, "").await
+}
+
+/// 同 [`read_capped`]，同时把读到的字节按 UTF-8 边界增量推给 `sink`。
+///
+/// `label` 非空时每段增量前面加 `[label] `（区分 stdout / stderr 两条流在时间上的交错；
+/// 收尾时 `merge_output` 仍按「先 stdout 后 stderr」给正文，两者有意不一致：
+/// 增量是给人看的实时画面，正文是给模型看的确定结果）。
+///
+/// 推流不额外占内存：解码用的残留只保留跨块的半个 UTF-8 字符，最多 3 字节。
+async fn read_capped_into<R>(
+    reader: Option<R>,
+    exited: &AtomicBool,
+    stop: &AtomicBool,
+    sink: Option<&OutputSink>,
+    label: &str,
+) -> (Vec<u8>, u64)
 where
     R: AsyncRead + Unpin,
 {
     let mut kept = Vec::new();
     let mut dropped = 0u64;
+    // 跨块的半个 UTF-8 字符：块边界常常切在多字节字符中间。
+    let mut carry: Vec<u8> = Vec::new();
     let Some(mut reader) = reader else {
         return (kept, dropped);
     };
@@ -533,6 +559,18 @@ where
             // EOF 或读错误：已读到的部分照常返回，不再继续。
             Ok(Ok(0)) | Ok(Err(_)) => break,
             Ok(Ok(n)) => {
+                if let Some(sink) = sink
+                    && sink.is_live()
+                {
+                    let text = decode_incremental(&mut carry, &buf[..n]);
+                    if !text.is_empty() {
+                        if label.is_empty() {
+                            sink.write(&text);
+                        } else {
+                            sink.write(format!("[{label}] {text}"));
+                        }
+                    }
+                }
                 let room = BASH_OUTPUT_LIMIT.saturating_sub(kept.len());
                 let take = room.min(n);
                 kept.extend_from_slice(&buf[..take]);
@@ -542,7 +580,54 @@ where
             Err(_) => {}
         }
     }
+    if let Some(sink) = sink
+        && !carry.is_empty()
+        && sink.is_live()
+    {
+        // 收官时残留的半个字符不再是「半个」：按 lossy 补齐，别把最后一个字吃掉。
+        let tail = String::from_utf8_lossy(&carry).into_owned();
+        carry.clear();
+        if label.is_empty() {
+            sink.write(&tail);
+        } else {
+            sink.write(format!("[{label}] {tail}"));
+        }
+    }
     (kept, dropped)
+}
+
+/// 增量解码：把 `chunk` 接到 `carry` 后面，返回**完整字符**前缀，剩下的半个字符留在 `carry`。
+///
+/// 非法字节序列不留在 `carry` 里（否则会永久卡住后续解码），直接按替换字符跳过一字节。
+fn decode_incremental(carry: &mut Vec<u8>, chunk: &[u8]) -> String {
+    carry.extend_from_slice(chunk);
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(carry) {
+            Ok(s) => {
+                out.push_str(s);
+                carry.clear();
+                return out;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    out.push_str(std::str::from_utf8(&carry[..valid]).unwrap_or_default());
+                    carry.drain(..valid);
+                }
+                match e.error_len() {
+                    // 半个字符：等下一块补齐
+                    None => return out,
+                    // 真非法字节：跳过一个，继续解，避免卡死
+                    Some(bad) => {
+                        out.push_str(&String::from_utf8_lossy(&carry[..bad.min(carry.len())]));
+                        let skip = bad.min(carry.len());
+                        carry.drain(..skip);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// 合并 stdout 与 stderr（先 stdout 后 stderr），总量截断到上限并标注丢弃字节数。
@@ -611,6 +696,72 @@ mod tests {
     /// 永不置位的退出标志：模拟「子进程仍在运行」，读取只靠 EOF 收尾。
     fn live() -> AtomicBool {
         AtomicBool::new(false)
+    }
+
+    /// 按块吐数据的读取源：用来验证「边读边推」，而不是等 EOF 才给一整段。
+    struct Chunks {
+        parts: Vec<&'static [u8]>,
+    }
+
+    impl AsyncRead for Chunks {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.parts.is_empty() {
+                return std::task::Poll::Ready(Ok(())); // EOF
+            }
+            let part = self.parts.remove(0);
+            buf.put_slice(part);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn decode_incremental_keeps_half_a_multibyte_char() {
+        let mut carry = Vec::new();
+        // 「中」= E4 B8 AD：前两字节先到，最后一个字节后到
+        assert_eq!(decode_incremental(&mut carry, &[0xE4, 0xB8]), "");
+        assert_eq!(carry.len(), 2, "半个字符应留在 carry 里");
+        assert_eq!(decode_incremental(&mut carry, &[0xAD]), "中");
+        assert!(carry.is_empty());
+        // 真非法字节不留在 carry 里，否则后续解码永久卡住
+        let out = decode_incremental(&mut carry, &[0xFF, b'a']);
+        assert!(
+            out.ends_with('a'),
+            "非法字节应被跳过而不是卡住，得到 {out:?}"
+        );
+        assert!(carry.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_capped_into_pushes_incrementally_with_label() {
+        use crate::output::OutputSink;
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = got.clone();
+        let emit: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |s: String| {
+            recorder.lock().unwrap().push(s);
+        });
+        let sink = OutputSink::new("bash".into(), "c1".into(), emit, 10_000);
+        let reader = Chunks {
+            parts: vec![b"line1\n".as_slice(), b"line2\n".as_slice()],
+        };
+        let stop = live();
+        let (kept, dropped) =
+            read_capped_into(Some(reader), &live(), &stop, Some(&sink), "stderr").await;
+        sink.flush();
+        assert_eq!(kept, b"line1\nline2\n", "正文仍是完整字节");
+        assert_eq!(dropped, 0);
+        let joined = got.lock().unwrap().join("");
+        assert!(
+            joined.contains("[stderr] line1"),
+            "增量应带流标签，得到 {joined:?}"
+        );
+        assert!(
+            joined.contains("[stderr] line2"),
+            "第二块应作为独立增量到达"
+        );
     }
 
     /// 永不 EOF 的读取源：模拟孙进程仍持有管道写端。

@@ -24,7 +24,7 @@
 
 ## 3. 行为契约（逐字固定，禁止擅改）
 
-- 事件：14 种变体、`StopReason`（八值）、事件顺序以 `DESIGN.md` §3.6 为基线（正常轮 / 最终轮 / 问人 / 错误四条路径）。事件只承载本次事务的动态流：起始历史不广播，且没有全量快照事件。
+- 事件：16 种变体、`StopReason`（八值）、事件顺序以 `DESIGN.md` §3.6 为基线（正常轮 / 最终轮 / 问人 / 错误四条路径）。事件只承载本次事务的动态流：起始历史不广播，且没有全量快照事件。
 - **文案在每套 pack 内逐字固定**（`docs/DESIGN-LANG.md`）：模型面文本有 `Zh` / `En` 两套 pack，`Agent::use_zh()` 切换，不调用即 `En`。任一文案改动 MUST 同时更新两套 pack 与本条。两套清单如下，逐字不得改动。
   - `Zh` pack：`工具执行失败: <err>`；`ratom: 未注册工具 "<name>"`；`工具执行失败: 参数解析失败: <原因>`；`[输出超过 262144 字节上限，已截断，丢弃 N 字节]`；`工具调用未执行: 会话在结果返回前中断`；`命令退出码 <code>`（Bash 首行，其后换行附完整输出，再经 `tools::error::command_failed` 追加原因与下一步）；`skill` 的成功回执 `[可用资源：…]` / `[资源基准：…]` / `[可用工具：…]`；截断标记 `…已截断 {n} 字符；请缩小范围后重试…`。
   - `En` pack：`Tool failed: <err>`；`ratom: tool is not registered "<name>"`；`Tool failed: could not parse arguments: <reason>`；`[output exceeded the 262144-byte limit and was truncated; dropped N byte(s)]`（N 为 1 用单数 `byte`，其余 `bytes`，经 `lang::en_plural` 取）；`tool call not executed: the session was interrupted before the result arrived`；`Command exited with code <code>`；`skill` 回执 `[Available resources: …]` / `[Resource base: …]` / `[Available tools: …]`；截断标记 `…truncated {n} characters; narrow the range and retry…`。

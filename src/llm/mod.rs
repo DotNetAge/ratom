@@ -10,6 +10,7 @@ use std::pin::Pin;
 
 use async_trait::async_trait;
 use futures::Stream;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::context::RunCx;
@@ -28,12 +29,24 @@ pub const RESERVED_WIRE_KEYS: &[&str] = &[
     "stream_options",
     "enable_thinking",
     "max_tokens",
+    "max_completion_tokens",
     "top_p",
     "top_k",
     "seed",
     "stop",
     "presence_penalty",
     "frequency_penalty",
+    "tool_choice",
+    "parallel_tool_calls",
+    "response_format",
+    "reasoning_effort",
+    "service_tier",
+    "store",
+    "metadata",
+    "safety_identifier",
+    "prompt_cache_key",
+    "verbosity",
+    "logit_bias",
 ];
 
 /// 校验 [`ModelParams::extra`]：键非空，且不得与类型化 wire 字段（[`RESERVED_WIRE_KEYS`]）冲突。
@@ -58,6 +71,139 @@ pub fn validate_extra(extra: &BTreeMap<String, Value>) -> Result<(), LlmError> {
 
 #[cfg(feature = "openai")]
 pub use openai::OpenAi;
+
+/// 工具选择策略（OpenAI `tool_choice`）。
+///
+/// 线格式三态是字符串（`auto` / `none` / `required`），指定某个工具时是对象
+/// `{"type":"function","function":{"name":"…"}}`——对象形态与字符串形态混在一个枚举里，
+/// 所以序列化手写（派生会漏掉 `type` 字段）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolChoice {
+    /// 模型自己决定要不要调工具（有工具时的缺省）。
+    Auto,
+    /// 禁止调用任何工具。
+    None,
+    /// 必须调一个工具。
+    Required,
+    /// 只许调指定名字的那一个工具。
+    Function {
+        /// 工具名。
+        name: String,
+    },
+}
+
+impl Serialize for ToolChoice {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ToolChoice::Auto => serializer.serialize_str("auto"),
+            ToolChoice::None => serializer.serialize_str("none"),
+            ToolChoice::Required => serializer.serialize_str("required"),
+            ToolChoice::Function { name } => {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("type", "function")?;
+                let mut inner = std::collections::BTreeMap::new();
+                inner.insert("name", name.as_str());
+                map.serialize_entry("function", &inner)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolChoice {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        match &value {
+            Value::String(s) => match s.as_str() {
+                "auto" => Ok(ToolChoice::Auto),
+                "none" => Ok(ToolChoice::None),
+                "required" => Ok(ToolChoice::Required),
+                other => Err(serde::de::Error::custom(format!(
+                    "未知的 tool_choice 字符串 `{other}`"
+                ))),
+            },
+            Value::Object(map) => match map.get("function").and_then(|f| f.get("name")) {
+                Some(Value::String(name)) => Ok(ToolChoice::Function { name: name.clone() }),
+                _ => Err(serde::de::Error::custom(
+                    "tool_choice 对象缺少 function.name",
+                )),
+            },
+            _ => Err(serde::de::Error::custom("tool_choice 形态非法")),
+        }
+    }
+}
+
+/// 输出格式约束（OpenAI `response_format`）。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseFormat {
+    /// 普通文本（缺省）。
+    Text,
+    /// 必须是合法 JSON 对象（老 JSON 模式）。
+    JsonObject,
+    /// 必须匹配给定 JSON Schema（Structured Outputs）。
+    JsonSchema {
+        /// 这个 schema 的名字（端点要求非空）。
+        name: String,
+        /// JSON Schema 本体。
+        schema: Value,
+        /// 是否严格按 schema 校验。
+        strict: Option<bool>,
+        /// 给人看的说明。
+        description: Option<String>,
+    },
+}
+
+/// 思考强度（OpenAI `reasoning_effort`；不是所有推理模型都支持全部取值）。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    /// 不思考。
+    None,
+    /// 最低。
+    Minimal,
+    /// 低。
+    Low,
+    /// 中（多数模型的缺省）。
+    Medium,
+    /// 高。
+    High,
+    /// 极高。
+    XHigh,
+    /// 最高。
+    Max,
+}
+
+/// 服务档位（OpenAI `service_tier`）。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceTier {
+    /// 按项目设置。
+    Auto,
+    /// 标准档。
+    Default,
+    /// Flex 处理（更慢更便宜）。
+    Flex,
+    /// Scale 档。
+    Scale,
+    /// 优先档。
+    Priority,
+    /// 快速档。
+    Fast,
+}
+
+/// 回答详略（OpenAI `verbosity`）。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Verbosity {
+    /// 简要。
+    Low,
+    /// 中等（缺省）。
+    Medium,
+    /// 详尽。
+    High,
+}
 
 /// 采样与生成参数（与 `temperature` 同级，挂在 [`ChatRequest`] 上）。
 ///
@@ -84,6 +230,30 @@ pub struct ModelParams {
     pub presence_penalty: Option<f32>,
     /// 频率惩罚；`None` 时不发 `frequency_penalty`。
     pub frequency_penalty: Option<f32>,
+    /// 生成 token 数上限（含思考 token；`max_tokens` 的替代者）；`None` 时不发。
+    pub max_completion_tokens: Option<u32>,
+    /// 工具选择策略；`None` 时不发（端点默认「有工具就 auto」）。
+    pub tool_choice: Option<ToolChoice>,
+    /// 是否允许一轮里并发多个工具调用；`None` 时不发。
+    pub parallel_tool_calls: Option<bool>,
+    /// 输出格式约束；`None` 时不发。
+    pub response_format: Option<ResponseFormat>,
+    /// 思考强度；`None` 时不发。
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// 服务档位；`None` 时不发。
+    pub service_tier: Option<ServiceTier>,
+    /// 是否让端点存这次请求（蒸馏/评测用）；`None` 时不发。
+    pub store: Option<bool>,
+    /// 附在请求上的键值元数据（键 ≤64、值 ≤512 字符，由端点校验）。
+    pub metadata: Option<BTreeMap<String, String>>,
+    /// 终端用户稳定标识（滥用检测用），建议哈希后传。
+    pub safety_identifier: Option<String>,
+    /// 前缀缓存分组键（取代已弃用的 `user`）。
+    pub prompt_cache_key: Option<String>,
+    /// 回答详略；`None` 时不发。
+    pub verbosity: Option<Verbosity>,
+    /// 按 token 改概率（键是 tokenizer 里的 token id，值 -100..100）。
+    pub logit_bias: Option<BTreeMap<String, i32>>,
     /// 端点专有顶层键透传通道（**窄口径 `any` 例外**，见 `AGENTS.md` §2 与 `DESIGN.md` 决策 17）。
     ///
     /// 键是请求体顶层的端点专有/未类型化键（如 Ollama `/v1` 的 `reasoning_effort`、
@@ -124,6 +294,10 @@ pub enum Chunk {
     Content(String),
     /// 思考增量。
     Thinking(String),
+    /// 拒答增量（OpenAI `delta.refusal`）。
+    ///
+    /// 与 [`Chunk::Content`] 分列：拒答不是正文，拼在一起会让宿主把「我不做」当成回答。
+    Refusal(String),
     /// 工具调用增量。
     ToolCall(ToolCallDelta),
     /// 流尾：`finish_reason` 与 `usage` 归一化后恰好出现一次。

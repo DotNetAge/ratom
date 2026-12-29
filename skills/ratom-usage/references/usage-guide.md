@@ -167,11 +167,13 @@ Precedence: builder method > environment variable > default. An empty environmen
 
 ### Sampling and Generation Parameters (`ModelParams`)
 
-The seven sampling parameters are aggregated with types in `ChatRequest.params`, with a single builder entry `.params(ModelParams)`; there are no seven separate methods. `None` (an empty `stop` vector) means "not set", and the corresponding key is omitted entirely from the wire format, so under default parameters the request body is key-for-key identical to older versions and strict OpenAI endpoints never receive unknown fields:
+All 19 parameters are aggregated with types in `ChatRequest.params`, with a single builder entry `.params(ModelParams)`; there is no per-field builder method. `None` (an empty `stop` vector) means "not set", and the corresponding key is omitted entirely from the wire format, so under default parameters the request body is key-for-key identical to older versions and strict OpenAI endpoints never receive unknown fields:
 
 ```rust
 use std::collections::BTreeMap;
-use ratom::{Agent, ModelParams};
+use ratom::{
+    Agent, ModelParams, ReasoningEffort, ResponseFormat, ServiceTier, ToolChoice, Verbosity,
+};
 use serde_json::json;
 
 let params = ModelParams {
@@ -182,12 +184,23 @@ let params = ModelParams {
     stop: vec!["\n".to_string()],   // stop sequences; an empty Vec sends no stop (wire format is an array)
     presence_penalty: Some(0.0),
     frequency_penalty: Some(0.0),
-    // Pass-through for endpoint-specific / untyped top-level keys; empty map by default, sends no extra keys.
-    // The example below is the thinking-off key that actually works on Ollama 0.40.25 /v1/chat/completions;
-    // native /api/chat uses think:false, do not mix the two on the same channel.
-    extra: BTreeMap::from([
-        ("reasoning_effort".to_string(), json!("none")),
-    ]),
+    logit_bias: Some(BTreeMap::from([("50256".to_string(), -100)])),
+    // Generation control (all typed since 0.3.0)
+    max_completion_tokens: Some(512),
+    tool_choice: Some(ToolChoice::Function { name: "bash".into() }),
+    parallel_tool_calls: Some(false),
+    response_format: Some(ResponseFormat::JsonObject),
+    reasoning_effort: Some(ReasoningEffort::Low),   // ReasoningEffort::None turns thinking off
+    verbosity: Some(Verbosity::Medium),
+    // Operations / attribution
+    service_tier: Some(ServiceTier::Auto),
+    store: Some(false),
+    metadata: Some(BTreeMap::from([("trace".to_string(), "r-42".to_string())])),
+    safety_identifier: Some("user-hash".into()),
+    prompt_cache_key: Some("repo-digest".into()),
+    // Pass-through for endpoint-specific top-level keys; empty map by default, sends no extra keys.
+    // E.g. think / keep_alive on Ollama native /api/chat; budget-style thinking goes to thinking.budget_tokens.
+    extra: BTreeMap::from([("think".to_string(), json!(false))]),
 };
 
 let out = Agent::ask("Introduce Rust in one sentence")
@@ -202,16 +215,16 @@ let out = Agent::ask("Introduce Rust in one sentence")
 
 #### Endpoint-Specific Key Pass-Through (`extra`)
 
-`extra: BTreeMap<String, serde_json::Value>` is the single narrow exception to the "do not use `serde_json::Value` as a catch-all payload" red line, used only for **endpoint-specific or not-yet-typed top-level request body keys** (such as `reasoning_effort` on Ollama `/v1`, and `think`, `keep_alive`, `options` on native `/api/chat`):
+`extra: BTreeMap<String, serde_json::Value>` is the single narrow exception to the "do not use `serde_json::Value` as a catch-all payload" red line, used only for **endpoint-specific top-level request body keys that have no typed field** (such as `think`, `keep_alive`, `options` on Ollama native `/api/chat`, and `thinking.budget_tokens` for budget-style thinking):
 
 - Keys are **flattened** into the top level of the request body, at the same level as `model` / `temperature`, never nested as `"extra": {...}`; `BTreeMap` guarantees deterministic key order.
 - The default empty map produces no keys, so the request body is key-for-key identical to older versions (no extra `"extra":{}`).
-- The 14 reserved keys (`model` / `messages` / `tools` / `temperature` / `stream` / `stream_options` / `enable_thinking` / `max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty`) and the empty-string key must not be put into `extra`; a conflict returns `LlmError::Protocol` locally before the request is sent, and never overwrites or duplicates a key.
+- The 26 reserved keys (`model` / `messages` / `tools` / `temperature` / `stream` / `stream_options` / `enable_thinking` / `max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty` / `logit_bias` / `max_completion_tokens` / `tool_choice` / `parallel_tool_calls` / `response_format` / `reasoning_effort` / `verbosity` / `service_tier` / `store` / `metadata` / `safety_identifier` / `prompt_cache_key`) and the empty-string key must not be put into `extra`; a conflict returns `LlmError::Protocol` locally before the request is sent, and never overwrites or duplicates a key.
 - Whether the endpoint recognizes these keys is the host's responsibility for the target endpoint; when unrecognized, whether it ignores them or returns 400 depends on the endpoint.
 
-> The thinking switch differs by endpoint/channel: `.thinking(false)` only **omits** the `enable_thinking` key and never writes any vendor key automatically. On local Ollama `0.40.25`: on `/v1/chat/completions` neither `think:false` (a native `/api/chat` key) nor `enable_thinking:false` cleared reasoning; the effective switch on that endpoint is `reasoning_effort:"none"`, which can be passed through via `extra`. For endpoint differences see "the endpoint-specific keys section" of `CLI.md`.
+> The thinking switch differs by endpoint/channel: `.thinking(false)` only **omits** the `enable_thinking` key and never writes any vendor key automatically. On local Ollama `0.40.25`: on `/v1/chat/completions` neither `think:false` (a native `/api/chat` key) nor `enable_thinking:false` cleared reasoning; the effective switch on that endpoint is `reasoning_effort:"none"`, now a typed field (`ModelParams::reasoning_effort = Some(ReasoningEffort::None)`; CLI: `RATOM_REASONING_EFFORT=none`). For endpoint differences see "the endpoint-specific keys section" of `CLI.md`.
 
-- The library itself does not read the `RATOM_THINKING` / `RATOM_MAX_TOKENS` / `RATOM_EXTRA_JSON` environment variables; these three variables are process-level switches of the bundled CLI (`RATOM_EXTRA_JSON` parses into `ModelParams.extra`), see `CLI.md`.
+- The library itself does not read the `RATOM_THINKING` / `RATOM_MAX_TOKENS` / `RATOM_REASONING_EFFORT` / `RATOM_EXTRA_JSON` environment variables; these four variables are process-level switches of the bundled CLI (`RATOM_EXTRA_JSON` parses into `ModelParams.extra`), see `CLI.md`.
 
 Built-in OpenAI-compatible client:
 
@@ -468,7 +481,7 @@ let out = Agent::ask("Follow the steps given by the skill")
 5. After asking a human do not resend the original question: append `Message::tool(&req.tool_call_id, …)` then `Agent::resume(…)`.
 6. Strict endpoints (DeepSeek and the like) are sensitive to tool pairing; do not bypass the kernel to assemble requests yourself.
 7. After injecting `.registry(...)` you must `unregister` yourself, otherwise the entry stays in the table forever.
-8. `RATOM_THINKING=0` / `.thinking(false)` only **omits** `enable_thinking`, which does not mean every endpoint stops thinking. On local Ollama `0.40.25`: on `/v1/chat/completions` both `enable_thinking:false` and top-level `think:false` (the latter is a native `/api/chat` key) failed to clear reasoning; the effective switch on that `/v1` endpoint is `reasoning_effort:"none"`, which zeroes reasoning when sent via `ModelParams.extra` (CLI: `RATOM_EXTRA_JSON='{"reasoning_effort":"none"}'`). Do not treat "`enable_thinking` not sent" as "the model did not think"; go by whether `reasoning_content` is actually empty. For endpoint/version/model differences see `CLI.md`.
+8. `RATOM_THINKING=0` / `.thinking(false)` only **omits** `enable_thinking`, which does not mean every endpoint stops thinking. On local Ollama `0.40.25`: on `/v1/chat/completions` both `enable_thinking:false` and top-level `think:false` (the latter is a native `/api/chat` key) failed to clear reasoning; the effective switch on that `/v1` endpoint is `reasoning_effort:"none"`, which zeroes reasoning when sent via the typed field `ModelParams::reasoning_effort` (CLI: `RATOM_REASONING_EFFORT=none`). Do not treat "`enable_thinking` not sent" as "the model did not think"; go by whether `reasoning_content` is actually empty. For endpoint/version/model differences see `CLI.md`.
 
 ## 16. WASM
 

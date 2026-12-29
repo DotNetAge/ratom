@@ -167,11 +167,13 @@ Message::images(vec![/* Part::Image */]); // 图片通道：本轮工具产出�
 
 ### 采样与生成参数（`ModelParams`）
 
-七个采样参数类型化聚合在 `ChatRequest.params`，只有一个 builder 入口 `.params(ModelParams)`；不提供七个散方法。`None`（`stop` 为空向量）表示不设置，线格式里对应键整个省略，因此默认参数下请求体与旧版逐键等价，严格 OpenAI 端点不会收到未知字段：
+19 个参数类型化聚合在 `ChatRequest.params`，只有一个 builder 入口 `.params(ModelParams)`，不为每个字段散出方法。`None`（`stop` 为空向量）表示不设置，线格式里对应键整个省略，因此默认参数下请求体与旧版逐键等价，严格 OpenAI 端点不会收到未知字段：
 
 ```rust
 use std::collections::BTreeMap;
-use ratom::{Agent, ModelParams};
+use ratom::{
+    Agent, ModelParams, ReasoningEffort, ResponseFormat, ServiceTier, ToolChoice, Verbosity,
+};
 use serde_json::json;
 
 let params = ModelParams {
@@ -182,12 +184,23 @@ let params = ModelParams {
     stop: vec!["\n".to_string()],   // 停止序列；空 Vec 不发 stop（线格式为数组）
     presence_penalty: Some(0.0),
     frequency_penalty: Some(0.0),
-    // 端点专有/未类型化顶层键透传；默认空 map，不发任何额外键。
-    // 下例是 Ollama 0.40.25 的 /v1/chat/completions 实测有效的关思考键；
-    // 原生 /api/chat 用的是 think:false，二者不要混用到同一通道。
-    extra: BTreeMap::from([
-        ("reasoning_effort".to_string(), json!("none")),
-    ]),
+    logit_bias: Some(BTreeMap::from([("50256".to_string(), -100)])),
+    // 生成控制（0.3.0 起全部类型化）
+    max_completion_tokens: Some(512),
+    tool_choice: Some(ToolChoice::Function { name: "bash".into() }),
+    parallel_tool_calls: Some(false),
+    response_format: Some(ResponseFormat::JsonObject),
+    reasoning_effort: Some(ReasoningEffort::Low),   // 关思考时用 ReasoningEffort::None
+    verbosity: Some(Verbosity::Medium),
+    // 运营/归因
+    service_tier: Some(ServiceTier::Auto),
+    store: Some(false),
+    metadata: Some(BTreeMap::from([("trace".to_string(), "r-42".to_string())])),
+    safety_identifier: Some("user-hash".into()),
+    prompt_cache_key: Some("repo-digest".into()),
+    // 端点专有顶层键透传；默认空 map，不发任何额外键。
+    // 例：Ollama 原生 /api/chat 的 think / keep_alive；预算型思考写 thinking.budget_tokens。
+    extra: BTreeMap::from([("think".to_string(), json!(false))]),
 };
 
 let out = Agent::ask("用一句话介绍 Rust")
@@ -202,16 +215,16 @@ let out = Agent::ask("用一句话介绍 Rust")
 
 #### 端点专有键透传（`extra`）
 
-`extra: BTreeMap<String, serde_json::Value>` 是「不用 `serde_json::Value` 当万能载荷」红线的唯一窄口径例外，只用于**端点专有或尚未类型化的请求体顶层键**（如 Ollama `/v1` 的 `reasoning_effort`，原生 `/api/chat` 的 `think`、`keep_alive`、`options`）：
+`extra: BTreeMap<String, serde_json::Value>` 是「不用 `serde_json::Value` 当万能载荷」红线的唯一窄口径例外，只用于**端点专有、尚无类型化字段的请求体顶层键**（如 Ollama 原生 `/api/chat` 的 `think`、`keep_alive`、`options`，以及预算型思考的 `thinking.budget_tokens`）：
 
 - 键会**平铺**到请求体顶层，与 `model` / `temperature` 等同级，不会嵌套成 `"extra": {...}`；`BTreeMap` 保证键序确定。
 - 默认空 map 不产生任何键，请求体与旧版逐键等价（不会多发 `"extra":{}`）。
-- 14 个保留键（`model` / `messages` / `tools` / `temperature` / `stream` / `stream_options` / `enable_thinking` / `max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty`）和空字符串键禁止放进 `extra`；冲突在发请求前本地返回 `LlmError::Protocol`，不会覆盖或重复发送。
+- 26 个保留键（`model` / `messages` / `tools` / `temperature` / `stream` / `stream_options` / `enable_thinking` / `max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty` / `logit_bias` / `max_completion_tokens` / `tool_choice` / `parallel_tool_calls` / `response_format` / `reasoning_effort` / `verbosity` / `service_tier` / `store` / `metadata` / `safety_identifier` / `prompt_cache_key`）和空字符串键禁止放进 `extra`；冲突在发请求前本地返回 `LlmError::Protocol`，不会覆盖或重复发送。
 - 端点是否识别这些键由宿主按目标端点负责；不识别时是忽略还是 400 取决于端点。
 
-> 思考开关随端点/通道而不同：`.thinking(false)` 只是**省略** `enable_thinking` 键，不会自动写入任何厂商键。本机 Ollama `0.40.25` 上：`/v1/chat/completions` 上 `think:false`（原生 `/api/chat` 的键）与 `enable_thinking:false` 都没能清空 reasoning；该端点的有效开关是 `reasoning_effort:"none"`，可经 `extra` 透传。端点差异见 `CLI.md`「端点专有键与思考开关」。
+> 思考开关随端点/通道而不同：`.thinking(false)` 只是**省略** `enable_thinking` 键，不会自动写入任何厂商键。本机 Ollama `0.40.25` 上：`/v1/chat/completions` 上 `think:false`（原生 `/api/chat` 的键）与 `enable_thinking:false` 都没能清空 reasoning；该端点的有效开关是 `reasoning_effort:"none"`，现由类型化字段 `ModelParams::reasoning_effort = Some(ReasoningEffort::None)` 设置（CLI：`RATOM_REASONING_EFFORT=none`）。端点差异见 `CLI.md`「端点专有键与思考开关」。
 
-- 库本身不读取 `RATOM_THINKING` / `RATOM_MAX_TOKENS` / `RATOM_EXTRA_JSON` 环境变量；这三个变量是自带 CLI 的进程级开关（`RATOM_EXTRA_JSON` 解析为 `ModelParams.extra`），见 `CLI.md`。
+- 库本身不读取 `RATOM_THINKING` / `RATOM_MAX_TOKENS` / `RATOM_REASONING_EFFORT` / `RATOM_EXTRA_JSON` 环境变量；这四个变量是自带 CLI 的进程级开关（`RATOM_EXTRA_JSON` 解析为 `ModelParams.extra`），见 `CLI.md`。
 
 内置 OpenAI 兼容客户端：
 
@@ -468,7 +481,7 @@ let out = Agent::ask("按技能给出的步骤做事")
 5. 问人之后不要重发原问题：补 `Message::tool(&req.tool_call_id, …)` 再 `Agent::resume(…)`。
 6. 严格端点（DeepSeek 一类）对 tool 配对敏感，别绕过内核自己拼请求。
 7. `.registry(...)` 注入后要自己 `unregister`，否则条目会一直留在表里。
-8. `RATOM_THINKING=0` / `.thinking(false)` 只是**省略** `enable_thinking`，不等于所有端点都停止思考。本机 Ollama `0.40.25` 上：`/v1/chat/completions` 上 `enable_thinking:false` 与顶层 `think:false`（后者是原生 `/api/chat` 的键）都未清空 reasoning；该 `/v1` 端点的有效开关是 `reasoning_effort:"none"`，经 `ModelParams.extra`（CLI：`RATOM_EXTRA_JSON='{"reasoning_effort":"none"}'`）发送后 reasoning 归零。不要把「没发 `enable_thinking`」当成「模型没思考」，以 `reasoning_content` 实际为空为准；端点/版本/模型差异见 `CLI.md`。
+8. `RATOM_THINKING=0` / `.thinking(false)` 只是**省略** `enable_thinking`，不等于所有端点都停止思考。本机 Ollama `0.40.25` 上：`/v1/chat/completions` 上 `enable_thinking:false` 与顶层 `think:false`（后者是原生 `/api/chat` 的键）都未清空 reasoning；该 `/v1` 端点的有效开关是 `reasoning_effort:"none"`，经类型化字段 `ModelParams::reasoning_effort`（CLI：`RATOM_REASONING_EFFORT=none`）发送后 reasoning 归零。不要把「没发 `enable_thinking`」当成「模型没思考」，以 `reasoning_content` 实际为空为准；端点/版本/模型差异见 `CLI.md`。
 
 ## 十六、WASM
 

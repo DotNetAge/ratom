@@ -44,6 +44,7 @@ mod lang;
 pub mod llm;
 pub mod mcp;
 pub mod message;
+pub mod output;
 pub mod runtime;
 pub mod session;
 #[cfg(not(target_arch = "wasm32"))]
@@ -70,10 +71,15 @@ pub use lang::Lang;
 #[cfg(feature = "openai")]
 pub use llm::OpenAi;
 pub use llm::{
-    ChatRequest, Chunk, Llm, LlmStream, ModelParams, RESERVED_WIRE_KEYS, validate_extra,
+    ChatRequest, Chunk, Llm, LlmStream, ModelParams, RESERVED_WIRE_KEYS, ReasoningEffort,
+    ResponseFormat, ServiceTier, ToolChoice, Verbosity, validate_extra,
 };
 pub use mcp::{McpConfig, McpServerConfig, McpToolProvider};
-pub use message::{Message, Part, Role, ToolCall, ToolCallDelta, ToolSpec, Usage};
+pub use message::{
+    CompletionTokensDetails, Message, Part, PromptTokensDetails, Role, ToolCall, ToolCallDelta,
+    ToolSpec, Usage,
+};
+pub use output::{OutputSink, STREAM_FLUSH_CHARS, TOOL_STREAM_MAX_CHARS};
 #[cfg(feature = "control")]
 pub use runtime::{Registry, RunHandle, Status};
 pub use runtime::{RunId, new_run_id};

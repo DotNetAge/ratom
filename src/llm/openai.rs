@@ -17,7 +17,10 @@ use crate::agent::{
 use crate::context::RunCx;
 use crate::error::LlmError;
 use crate::llm::sse::{SseDecoder, SseEvent};
-use crate::llm::{ChatRequest, Chunk, Llm, LlmStream, ModelParams, validate_extra};
+use crate::llm::{
+    ChatRequest, Chunk, Llm, LlmStream, ModelParams, ReasoningEffort, ResponseFormat, ServiceTier,
+    ToolChoice, Verbosity, validate_extra,
+};
 use crate::message::{Message, Part, Role, ToolCallDelta, Usage};
 use crate::transport::{ByteStream, Transport, default_transport};
 
@@ -286,7 +289,7 @@ impl StreamState {
                 if let Some(refusal) = delta.refusal
                     && !refusal.is_empty()
                 {
-                    self.pending.push_back(Chunk::Content(refusal));
+                    self.pending.push_back(Chunk::Refusal(refusal));
                 }
                 for tc in delta.tool_calls {
                     let id = tc.id.filter(|s| !s.is_empty());
@@ -329,6 +332,30 @@ struct WireRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<ToolChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<WireResponseFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_tier: Option<ServiceTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    safety_identifier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verbosity: Option<Verbosity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logit_bias: Option<BTreeMap<String, i32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_k: Option<u32>,
@@ -350,6 +377,47 @@ struct StreamOptions {
     include_usage: bool,
 }
 
+/// 线格式 `response_format`：与 OpenAI 的判别式对象一致。
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireResponseFormat {
+    Text,
+    JsonObject,
+    JsonSchema { json_schema: WireJsonSchema },
+}
+
+#[derive(Serialize)]
+struct WireJsonSchema {
+    name: String,
+    schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
+impl From<ResponseFormat> for WireResponseFormat {
+    fn from(value: ResponseFormat) -> Self {
+        match value {
+            ResponseFormat::Text => WireResponseFormat::Text,
+            ResponseFormat::JsonObject => WireResponseFormat::JsonObject,
+            ResponseFormat::JsonSchema {
+                name,
+                schema,
+                strict,
+                description,
+            } => WireResponseFormat::JsonSchema {
+                json_schema: WireJsonSchema {
+                    name,
+                    schema,
+                    strict,
+                    description,
+                },
+            },
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct WireMessage {
     role: &'static str,
@@ -357,6 +425,8 @@ struct WireMessage {
     content: Option<WireContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refusal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<WireToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -380,6 +450,9 @@ enum WirePart {
 #[derive(Serialize)]
 struct ImageUrl {
     url: String,
+    /// `auto` / `low` / `high` / `original`；`None` 时省略键（端点用 `auto`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -444,6 +517,18 @@ fn build_body(
         },
         enable_thinking: if thinking { Some(true) } else { None },
         max_tokens: p.max_tokens,
+        max_completion_tokens: p.max_completion_tokens,
+        tool_choice: p.tool_choice.clone(),
+        parallel_tool_calls: p.parallel_tool_calls,
+        response_format: p.response_format.clone().map(Into::into),
+        reasoning_effort: p.reasoning_effort,
+        service_tier: p.service_tier,
+        store: p.store,
+        metadata: p.metadata.clone(),
+        safety_identifier: p.safety_identifier.clone(),
+        prompt_cache_key: p.prompt_cache_key.clone(),
+        verbosity: p.verbosity,
+        logit_bias: p.logit_bias.clone(),
         top_p: p.top_p,
         top_k: p.top_k,
         seed: p.seed,
@@ -494,9 +579,10 @@ fn to_wire_message(msg: &Message, echo_reasoning: bool) -> WireMessage {
                     Part::Text { text } => out.push(WirePart::Text {
                         text: text.to_string(),
                     }),
-                    Part::Image { mime, data } => out.push(WirePart::ImageUrl {
+                    Part::Image { mime, data, detail } => out.push(WirePart::ImageUrl {
                         image_url: ImageUrl {
                             url: format!("data:{mime};base64,{data}"),
+                            detail: detail.as_deref().map(str::to_string),
                         },
                     }),
                 }
@@ -532,6 +618,11 @@ fn to_wire_message(msg: &Message, echo_reasoning: bool) -> WireMessage {
         } else {
             None
         },
+        refusal: msg
+            .refusal
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
         tool_calls,
         tool_call_id: msg.tool_call_id.clone().filter(|s| !s.is_empty()),
     }
@@ -617,6 +708,8 @@ mod tests {
             reasoning: None,
             tool_calls: Vec::new(),
             tool_call_id: Some("call_1".into()),
+
+            refusal: None,
         };
         let bare_user = Message {
             role: Role::User,
@@ -624,6 +717,8 @@ mod tests {
             reasoning: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+
+            refusal: None,
         };
         let silent_assistant = Message {
             role: Role::Assistant,
@@ -635,6 +730,8 @@ mod tests {
                 arguments: "{}".into(),
             }],
             tool_call_id: None,
+
+            refusal: None,
         };
         let req = ChatRequest {
             model: "m".into(),
@@ -680,6 +777,8 @@ mod tests {
                         arguments: "{\"text\":\"hi\"}".into(),
                     }],
                     tool_call_id: None,
+
+                    refusal: None,
                 },
                 Message::tool("call_1", "ok"),
             ],
@@ -767,7 +866,7 @@ mod tests {
                 stop: vec!["\n".to_string(), "END".to_string()],
                 presence_penalty: Some(0.0),
                 frequency_penalty: Some(-0.5),
-                extra: Default::default(),
+                ..ModelParams::default()
             },
         };
         let v = body_json(&req, false);
@@ -849,6 +948,143 @@ mod tests {
         // 既有固定键仍在。
         assert_eq!(v["model"], "test-model");
         assert_eq!(v["stream"], true);
+    }
+
+    #[test]
+    fn openai_typed_params_serialize_in_the_documented_shapes() {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("trace".to_string(), "t-1".to_string());
+        let mut bias = BTreeMap::new();
+        bias.insert("50256".to_string(), -100);
+        let req = ChatRequest {
+            model: "m".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            temperature: 0.7,
+            thinking: false,
+            params: ModelParams {
+                max_completion_tokens: Some(512),
+                tool_choice: Some(ToolChoice::Function {
+                    name: "bash".into(),
+                }),
+                parallel_tool_calls: Some(false),
+                response_format: Some(ResponseFormat::JsonSchema {
+                    name: "answer".into(),
+                    schema: json!({"type": "object"}),
+                    strict: Some(true),
+                    description: None,
+                }),
+                reasoning_effort: Some(ReasoningEffort::High),
+                service_tier: Some(ServiceTier::Flex),
+                store: Some(false),
+                metadata: Some(metadata),
+                safety_identifier: Some("hash-abc".into()),
+                prompt_cache_key: Some("bucket-1".into()),
+                verbosity: Some(Verbosity::Low),
+                logit_bias: Some(bias),
+                ..ModelParams::default()
+            },
+        };
+        let v = body_json(&req, false);
+        assert_eq!(v["max_completion_tokens"], 512);
+        // 指定工具是对象形态，必须带 type=function
+        assert_eq!(v["tool_choice"]["type"], "function");
+        assert_eq!(v["tool_choice"]["function"]["name"], "bash");
+        assert_eq!(v["parallel_tool_calls"], false);
+        assert_eq!(v["response_format"]["type"], "json_schema");
+        assert_eq!(v["response_format"]["json_schema"]["name"], "answer");
+        assert_eq!(v["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(v["reasoning_effort"], "high");
+        assert_eq!(v["service_tier"], "flex");
+        assert_eq!(v["store"], false);
+        assert_eq!(v["metadata"]["trace"], "t-1");
+        assert_eq!(v["safety_identifier"], "hash-abc");
+        assert_eq!(v["prompt_cache_key"], "bucket-1");
+        assert_eq!(v["verbosity"], "low");
+        assert_eq!(v["logit_bias"]["50256"], -100);
+    }
+
+    #[test]
+    fn tool_choice_string_forms_and_round_trip() {
+        for (choice, want) in [
+            (ToolChoice::Auto, json!("auto")),
+            (ToolChoice::None, json!("none")),
+            (ToolChoice::Required, json!("required")),
+        ] {
+            let v = serde_json::to_value(&choice).unwrap();
+            assert_eq!(v, want);
+            let back: ToolChoice = serde_json::from_value(v).unwrap();
+            assert_eq!(back, choice);
+        }
+        let obj = json!({"type": "function", "function": {"name": "grep"}});
+        let parsed: ToolChoice = serde_json::from_value(obj.clone()).unwrap();
+        assert_eq!(
+            parsed,
+            ToolChoice::Function {
+                name: "grep".into()
+            }
+        );
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), obj);
+    }
+
+    #[test]
+    fn refusal_chunk_and_usage_details_are_normalized() {
+        let mut st = StreamState::new(Box::pin(futures::stream::empty()));
+        st.handle_events(vec![SseEvent {
+            event: None,
+            data: r#"{"choices":[{"index":0,"delta":{"refusal":"我不能协助这件事"}}]}"#.into(),
+        }])
+        .unwrap();
+        assert!(
+            matches!(st.pending.pop_front(), Some(Chunk::Refusal(s)) if s == "我不能协助这件事"),
+            "refusal 必须走 Refusal 通道，不能混进 Content"
+        );
+
+        st.handle_events(vec![SseEvent {
+            event: None,
+            data: r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":64},"completion_tokens_details":{"reasoning_tokens":8}}}"#.into(),
+        }])
+        .unwrap();
+        let usage = st.usage.expect("应解析出 usage");
+        assert_eq!(usage.cached_tokens(), Some(64));
+        assert_eq!(usage.reasoning_tokens(), Some(8));
+        assert_eq!(usage.total_tokens, 120);
+    }
+
+    #[test]
+    fn image_detail_is_sent_only_when_set() {
+        let plain = Message::images(vec![Part::Image {
+            mime: "image/png".into(),
+            data: "QUJD".into(),
+            detail: None,
+        }]);
+        let detailed = Message::images(vec![Part::Image {
+            mime: "image/png".into(),
+            data: "QUJD".into(),
+            detail: Some("high".into()),
+        }]);
+        let v = serde_json::json!({"messages": []});
+        let _ = v;
+        for (msg, want) in [(plain, None), (detailed, Some("high"))] {
+            let req = ChatRequest {
+                model: "m".into(),
+                messages: vec![msg],
+                tools: vec![],
+                temperature: 0.0,
+                thinking: false,
+                params: ModelParams::default(),
+            };
+            let body = body_json(&req, false);
+            let part = &body["messages"][0]["content"][0];
+            assert_eq!(part["type"], "image_url");
+            match want {
+                Some(d) => assert_eq!(part["image_url"]["detail"], d),
+                None => assert!(
+                    part["image_url"].get("detail").is_none(),
+                    "未设细节时不得发送 detail"
+                ),
+            }
+        }
     }
 
     #[test]
@@ -935,6 +1171,7 @@ mod tests {
                 reasoning: Some("想".into()),
                 tool_calls: vec![],
                 tool_call_id: None,
+                refusal: None,
             }],
             tools: vec![],
             temperature: 0.0,
@@ -963,11 +1200,13 @@ mod tests {
                     Part::Image {
                         mime: "image/png".into(),
                         data: "QUJD".into(),
+                        detail: None,
                     },
                 ],
                 reasoning: None,
                 tool_calls: vec![],
                 tool_call_id: None,
+                refusal: None,
             }],
             tools: vec![],
             temperature: 0.0,
@@ -1027,7 +1266,8 @@ mod tests {
             data: "{\"choices\":[{\"delta\":{\"refusal\":\"无法回答\"}}]}".into(),
         }];
         st.handle_events(events).unwrap();
-        assert!(matches!(st.pending.pop_front(), Some(Chunk::Content(s)) if s == "无法回答"));
+        // refusal 走独立通道：拒答不是正文，混进 Content 会让宿主把「我不做」当成回答
+        assert!(matches!(st.pending.pop_front(), Some(Chunk::Refusal(s)) if s == "无法回答"));
 
         let mut st2 = StreamState::new(Box::pin(futures::stream::empty()));
         let err = st2

@@ -41,6 +41,10 @@ pub enum Event {
     ThinkingDelta(String),
     /// 模型回答文本增量（流式）。data：字符串。
     ContentDelta(String),
+    /// 模型拒答增量（流式）。data：字符串。
+    ///
+    /// 与 [`Event::ContentDelta`] 分列：拒答是「我不做这件事」，不是答案正文。
+    RefusalDelta(String),
     /// 工具调用参数增量（流式）。data：`ToolCallDelta`。
     ToolUseDelta(ToolCallDelta),
     /// 思考阶段完成。data：无。
@@ -67,6 +71,18 @@ pub enum Event {
         call_id: String,
         /// 解析后的参数；参数解析失败时为 `null`。
         args: Value,
+    },
+    /// 工具执行过程中的输出增量（流式）。data：工具名、调用 ID 与这段增量文本。
+    ///
+    /// **增量只是预览**：回给模型的正文仍然是收尾时那一整段 `ToolResult.text`。
+    /// 不订阅事件的宿主不会收到它（内核此时连通道都不建）。
+    ToolOutputDelta {
+        /// 工具名。
+        name: String,
+        /// 本次调用的 ID。
+        call_id: String,
+        /// 这段增量文本（已按 UTF-8 边界切好）。
+        delta: String,
     },
     /// 工具执行完成（问人路径不发，工具没有真正执行）。
     ToolExecEnd {
@@ -110,6 +126,7 @@ mod tests {
         let events = vec![
             (Event::ThinkingDelta(String::new()), "thinking_delta"),
             (Event::ContentDelta(String::new()), "content_delta"),
+            (Event::RefusalDelta(String::new()), "refusal_delta"),
             (
                 Event::ToolUseDelta(ToolCallDelta {
                     index: 0,
@@ -136,6 +153,14 @@ mod tests {
                     args: Value::Null,
                 },
                 "tool_exec_start",
+            ),
+            (
+                Event::ToolOutputDelta {
+                    name: "bash".into(),
+                    call_id: "c1".into(),
+                    delta: "x".into(),
+                },
+                "tool_output_delta",
             ),
             (
                 Event::ToolExecEnd {
@@ -178,6 +203,21 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(reason).unwrap(), json!(want));
         }
+    }
+
+    #[test]
+    fn tool_output_delta_round_trips() {
+        let ev = Event::ToolOutputDelta {
+            name: "bash".into(),
+            call_id: "c1".into(),
+            delta: "编译中…".into(),
+        };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["type"], "tool_output_delta");
+        assert_eq!(v["data"]["call_id"], "c1");
+        assert_eq!(v["data"]["delta"], "编译中…");
+        let back: Event = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), v);
     }
 
     #[test]

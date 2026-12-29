@@ -102,6 +102,7 @@ async fn file_shares_one_event_stream_per_session() -> Result<(), Box<dyn Error>
         prompt_tokens: 100,
         completion_tokens: 10,
         total_tokens: 110,
+        ..Usage::default()
     });
     session.run(Agent::ask("问一").llm(llm.clone())).await?;
     session.run(Agent::ask("问二").llm(llm.clone())).await?;
@@ -146,6 +147,7 @@ async fn rewind_truncates_file_and_releases_seq() -> Result<(), Box<dyn Error>> 
         prompt_tokens: 10,
         completion_tokens: 1,
         total_tokens: 11,
+        ..Usage::default()
     });
     for q in ["问一", "问二", "问三"] {
         session.run(Agent::ask(q).llm(llm.clone())).await?;
@@ -187,6 +189,7 @@ async fn fork_copies_prefix_and_records_child_side_parent() -> Result<(), Box<dy
         prompt_tokens: 7,
         completion_tokens: 1,
         total_tokens: 8,
+        ..Usage::default()
     });
     parent.run(Agent::ask("问一").llm(llm.clone())).await?;
     parent.run(Agent::ask("问二").llm(llm.clone())).await?;
@@ -419,6 +422,7 @@ async fn rewind_boundary_skips_rounds_with_open_tool_calls() -> Result<(), Box<d
         prompt_tokens: 1,
         completion_tokens: 1,
         total_tokens: 2,
+        ..Usage::default()
     });
     session
         .run(Agent::ask("问一").llm(tool_llm.clone()))
@@ -486,6 +490,7 @@ fn done(reason: &str) -> Chunk {
             prompt_tokens: 10,
             completion_tokens: 2,
             total_tokens: 12,
+            ..Usage::default()
         }),
     }
 }
@@ -632,6 +637,7 @@ async fn rewind_before_base_restores_full_view() -> Result<(), Box<dyn Error>> {
         prompt_tokens: 50,
         completion_tokens: 5,
         total_tokens: 55,
+        ..Usage::default()
     });
     for q in ["问一", "问二", "问三"] {
         session.run(Agent::ask(q).llm(llm.clone())).await?;
@@ -692,6 +698,7 @@ async fn usage_sidecar_is_not_a_session() -> Result<(), Box<dyn Error>> {
         prompt_tokens: 1,
         completion_tokens: 1,
         total_tokens: 2,
+        ..Usage::default()
     });
     session.run(Agent::ask("问").llm(llm)).await?;
 

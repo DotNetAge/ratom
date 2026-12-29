@@ -203,6 +203,27 @@ async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError
 | `cx.run_id()` | 本次运行实例 ID |
 | `cx.is_cancelled()` | 是否已请求取消 |
 | `cx.cancelled().await` | 等待取消发生（可多次 await） |
+| `cx.write(text)` | 把执行过程中的增量推给观察者（`Event::ToolOutputDelta`）；没订阅者时是空操作 |
+| `cx.output()` | 取 `Option<&OutputSink>`：要在推流前自己判断「有没有人在看」时用；一般用 `cx.write` 就够 |
+
+### 让长任务的过程可见（`cx.write`）
+
+跑编译、跑测试、扫大目录这类工具，用户会等很久。`cx.write` 就是为这个准备的：
+
+```rust
+async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
+    for line in self.stream_lines().await? {
+        cx.write(&line);          // 攒够 256 字符内核才发一片，不用自己节流
+    }
+    Ok(ToolResult::text(text))    // 回给模型的仍是这一整段
+}
+```
+
+三条约定：
+
+- **增量只给观察者看，不进模型上下文**。`ToolResult.text` 是唯一的回传正文，`cx.write` 的内容不会出现在 `role=tool` 消息里（OpenAI 线格式没有这个概念）。
+- **阈值与上限由内核裁定**：攒够 `STREAM_FLUSH_CHARS`（256 字符）发一片，单次调用最多 `TOOL_STREAM_MAX_CHARS`（200000 字符），超限后内核只再发一条「已达上限」提示，工具侧后续写入被静默丢弃。
+- **顺序有保证**：`ToolExecStart` → 若干 `ToolOutputDelta` → `ToolExecEnd`，内核在收尾前先 `flush`，所以最后一片一定在 `ToolExecEnd` 之前。
 
 注入配置示例（宿主侧）：
 

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use crate::lang::Lang;
+use crate::output::OutputSink;
 use crate::runtime::RunId;
 
 /// 类型安全的运行时值槽：类型本身就是键。
@@ -145,20 +146,57 @@ impl Drop for Cancelled {
 }
 
 /// 本次运行的上下文：工具、钩子、自定义 Llm 通过它读取取消状态与宿主注入值。
+///
+/// 可克隆：内核给**每一次工具调用**派生一份带输出通道的视图（[`RunCx::write`]），
+/// 克隆只搬 `Arc`，不复制注入值。
+#[derive(Clone)]
 pub struct RunCx {
     cancel: Cancel,
-    values: Extensions,
+    values: Arc<Extensions>,
     run_id: RunId,
     lang: Lang,
+    /// 当前这次工具调用的增量通道；不在工具执行里（或没有事件订阅者）时为 `None`。
+    output: Option<OutputSink>,
 }
 
 impl RunCx {
     pub(crate) fn new(cancel: Cancel, values: Extensions, run_id: RunId, lang: Lang) -> Self {
         Self {
             cancel,
-            values,
+            values: Arc::new(values),
             run_id,
             lang,
+            output: None,
+        }
+    }
+
+    /// 派生一份绑定到某次工具调用的上下文（内核内部用）。
+    pub(crate) fn with_output(&self, output: Option<OutputSink>) -> Self {
+        Self {
+            cancel: self.cancel.clone(),
+            values: Arc::clone(&self.values),
+            run_id: self.run_id.clone(),
+            lang: self.lang,
+            output,
+        }
+    }
+
+    /// 当前这次调用的增量通道；没有订阅者时为 `None`。
+    ///
+    /// 工具通常不需要它——直接用 [`RunCx::write`] 即可；需要看「还有没有人在看」
+    /// 或想主动 `flush` 的实现（如 bash 边读边推）才取它。
+    pub fn output(&self) -> Option<&OutputSink> {
+        self.output.as_ref()
+    }
+
+    /// 推一段工具输出增量。
+    ///
+    /// **只影响观察者，不影响模型**：回给模型的正文仍然只有收尾时那一整段
+    /// `ToolResult.text`——`role=tool` 消息在 OpenAI 线格式里没有增量形态。
+    /// 没有订阅者时这是空操作。
+    pub fn write(&self, delta: impl AsRef<str>) {
+        if let Some(sink) = &self.output {
+            sink.write(delta);
         }
     }
 
@@ -247,6 +285,31 @@ mod tests {
         assert!(!cx.is_cancelled());
         cancel.cancel();
         assert!(cx.is_cancelled());
+    }
+
+    #[test]
+    fn run_cx_clone_shares_values_and_can_bind_an_output_channel() {
+        use crate::output::OutputSink;
+        let mut values = Extensions::new();
+        values.insert(Tenant(9));
+        let cx = RunCx::new(Cancel::new(), values, RunId::from("rt-2"), Lang::En);
+        let got = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorder = got.clone();
+        let emit: std::sync::Arc<dyn Fn(String) + Send + Sync> = std::sync::Arc::new(move |s| {
+            recorder.lock().unwrap().push(s);
+        });
+        let call_cx = cx.with_output(Some(OutputSink::new(
+            "bash".into(),
+            "c1".into(),
+            emit,
+            1024,
+        )));
+        // 克隆只搬 Arc：注入值与父视图是同一份
+        assert_eq!(call_cx.get::<Tenant>().map(|t| t.0), Some(9));
+        assert!(cx.output().is_none(), "父视图不该凭空多出通道");
+        call_cx.write("hi");
+        call_cx.output().unwrap().flush();
+        assert_eq!(got.lock().unwrap().as_slice(), ["hi"]);
     }
 
     #[tokio::test]

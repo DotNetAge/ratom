@@ -82,13 +82,13 @@ match out {
 | 思考模式 | 开启 | `.thinking()` |
 | 模型面文案语言 | 英文（`Lang::En`） | `.use_zh()` 切中文（`Lang::Zh`）；自定义 `Tool` 的 `description(lang)` / `parameters(lang)` 按 `Lang` 取文案，`cx.lang()` 取本次语言 |
 | 采样/生成参数（`max_tokens`/`top_p`/`top_k`/`seed`/`stop`/`presence_penalty`/`frequency_penalty`） | 全部缺省，wire 体省略 | `.params(ModelParams { .. })` 整体替换 |
-| 端点专有/未类型化顶层键（如 Ollama `/v1` 的 `reasoning_effort`、原生 `/api/chat` 的 `think`） | `extra` 为空 map，不发任何键 | `ModelParams.extra: BTreeMap<String, serde_json::Value>`，平铺进请求体 |
+| 端点专有顶层键（如 Ollama 原生 `/api/chat` 的 `think`、`keep_alive`） | `extra` 为空 map，不发任何键 | `ModelParams.extra: BTreeMap<String, serde_json::Value>`，平铺进请求体 |
 
 优先级 builder > 环境变量 > 默认值；环境变量空串视为未设置。`timeout` 只作用于单次模型请求。
 
-`ModelParams` 是聚合结构（`Default` 可用，七个采样字段为 `Option` 或空 `Vec`）：`None` / 空 `stop` 在线格式中整键省略，保证严格 OpenAI 端点不会因未知字段 400；`top_k` 是厂商扩展（官方 OpenAI 无此字段），确认端点支持再设；`top_p`/`presence_penalty`/`frequency_penalty` 为非有限浮点（NaN/Inf）时在发送前本地报 `LlmError::Protocol`，库不做端点范围裁剪。参数只挂在 `ChatRequest.params` 上，内置 `OpenAi` 从 `req.params` 取。`extra` 是「不用 `serde_json::Value` 当万能载荷」的唯一窄口径例外（`AGENTS.md` §2）：仅透传端点专有顶层未知键，`#[serde(flatten)]` 平铺、默认空 map 与旧请求体逐键等价；14 个保留键（与 `WireRequest` 字段一一对应，含 `enable_thinking`/`max_tokens` 等）和空键由 `validate_extra` 发送前本地拒绝。完整示例见 `references/usage-guide.md` 第七节。
+`ModelParams` 是聚合结构（`Default` 可用，19 个类型化字段为 `Option` 或空 `Vec`；另有 `ToolChoice` / `ResponseFormat` / `ReasoningEffort` / `ServiceTier` / `Verbosity` 五个枚举）：`None` / 空 `stop` 在线格式中整键省略，保证严格 OpenAI 端点不会因未知字段 400；`top_k` 是厂商扩展（官方 OpenAI 无此字段），确认端点支持再设；`top_p`/`presence_penalty`/`frequency_penalty` 为非有限浮点（NaN/Inf）时在发送前本地报 `LlmError::Protocol`，库不做端点范围裁剪。参数只挂在 `ChatRequest.params` 上，内置 `OpenAi` 从 `req.params` 取。`extra` 是「不用 `serde_json::Value` 当万能载荷」的唯一窄口径例外（`AGENTS.md` §2）：仅透传端点专有顶层未知键，`#[serde(flatten)]` 平铺、默认空 map 与旧请求体逐键等价；26 个保留键（与 `WireRequest` 字段一一对应，含 `enable_thinking`/`max_tokens`/`reasoning_effort`/`tool_choice` 等）和空键由 `validate_extra` 发送前本地拒绝。完整示例见 `references/usage-guide.md` 第七节。
 
-CLI（`src/bin/ratom.rs`）专属环境变量，库本身不读取：`RATOM_THINKING=0/false/off` 关闭思考（线格式为**省略** `enable_thinking`，其余取值保持默认开启；**不写任何厂商键**）；`RATOM_MAX_TOKENS=<正整数>` 限长（非法/空/0/负数/小数/溢出视为未设置）；`RATOM_EXTRA_JSON='{"reasoning_effort":"none"}'` 透传端点专有/未类型化顶层键（必须是非空 JSON 对象；非法 JSON/非对象/空对象/保留键一律 exit 1 并给中英双语指引，不静默忽略）。注意通道差异：`/v1/chat/completions` 上 `RATOM_THINKING=0`、`enable_thinking:false`、顶层 `think:false` 都未清空 reasoning（`think` 是原生 `/api/chat` 的键）；该 `/v1` 端点有效的是 `reasoning_effort:"none"`，经 `RATOM_EXTRA_JSON` 发送后 reasoning=0。详见 `CLI.md`「端点专有键与思考开关」。CLI 另支持可重复的 `-i/--image <path>` 与 `-f/--file <path>`（仅 UTF-8 文本，正文上限 25000 字符，超限头尾截断），`--` 后全为问题文本，未识别参数仍按旧规则拼成问题；详见 `CLI.md`。
+CLI（`src/bin/ratom.rs`）专属环境变量，库本身不读取：`RATOM_THINKING=0/false/off` 关闭思考（线格式为**省略** `enable_thinking`，其余取值保持默认开启；**不写任何厂商键**）；`RATOM_MAX_TOKENS=<正整数>` 限长（非法/空/0/负数/小数/溢出视为未设置）；`RATOM_REASONING_EFFORT=none|minimal|low|medium|high|xhigh|max` 设思考强度（类型化字段，不再经 extra）；`RATOM_EXTRA_JSON='{"think":false}'` 透传端点专有顶层键（必须是非空 JSON 对象；非法 JSON/非对象/空对象/保留键一律 exit 1 并给中英双语指引，不静默忽略）。注意通道差异：`/v1/chat/completions` 上 `RATOM_THINKING=0`、`enable_thinking:false`、顶层 `think:false` 都未清空 reasoning（`think` 是原生 `/api/chat` 的键）；该 `/v1` 端点有效的是 `reasoning_effort:"none"`，现由 `RATOM_REASONING_EFFORT=none` 发送（类型化字段），reasoning=0。详见 `CLI.md`「端点专有键与思考开关」。CLI 另支持可重复的 `-i/--image <path>` 与 `-f/--file <path>`（仅 UTF-8 文本，正文上限 25000 字符，超限头尾截断），`--` 后全为问题文本，未识别参数仍按旧规则拼成问题；详见 `CLI.md`。
 
 注入 `OpenAi` 时的两个坑：
 
@@ -135,9 +135,11 @@ impl Llm for FixedLlm {
 
 ### 6. 事件
 
-`.on_event(f)` 只保留一个回调，重复调用会覆盖；回调同步执行，不要阻塞。14 种事件：
+`.on_event(f)` 只保留一个回调，重复调用会覆盖；回调同步执行，不要阻塞。16 种事件：
 
-`thinking_delta`、`content_delta`、`tool_use_delta`、`thinking_done`、`token_usage`、`loop_end`、`tool_exec_start`、`tool_exec_end`、`message_appended`、`needs_input`、`delegated`、`final_answer`、`stop`、`complete`。事件只做本次事务的动态流：起始历史不广播，没有全量快照事件。
+`thinking_delta`、`content_delta`、`refusal_delta`、`tool_use_delta`、`thinking_done`、`token_usage`、`loop_end`、`tool_exec_start`、`tool_output_delta`、`tool_exec_end`、`message_appended`、`needs_input`、`delegated`、`final_answer`、`stop`、`complete`。
+
+两个新事件（0.3.0）：`refusal_delta` 是模型拒答的增量，**别当正文渲染**（拒答不是回答）；`tool_output_delta {name, call_id, delta}` 是工具执行中的输出增量，只在订阅事件时才有，`delta` 拼起来就是实时日志，但**不进模型上下文、不落盘**——回给模型的仍是 `tool_exec_end.result` 那一整段。`bash` 已接上 stdout/stderr 推流（stderr 带 `[stderr] ` 前缀）。事件只做本次事务的动态流：起始历史不广播，没有全量快照事件。
 
 正常轮次顺序：流式增量 → `thinking_done` → `token_usage` → `message_appended`（assistant）→ `stop(tool_loop)` → 每个工具 `tool_exec_start`/`tool_exec_end`/`message_appended` → `loop_end`。连续只读工具可并发执行，但上述事件仍按原始调用顺序发出；工具返回图片时在最后一条 `message_appended(tool)` 之后追加一条 user 图片消息的 `message_appended`。最终轮：流式增量 → `thinking_done` → `token_usage` → `message_appended`（assistant）→ `final_answer` → `complete` → `stop(finished)`。
 

@@ -2,13 +2,13 @@
 
 面向库使用者的完整说明：如何引入、配置、发起运行、读事件、处理终局、问人、取消、登记运行实例。所有 API 以当前 `src/` 为准，可运行示例在 `../examples/usage_guide.rs`。
 
-相关文档：项目总览见 [../README.md](../README.md)，命令行见 [../CLI.md](../CLI.md)，工具开发见 [TOOL_GUIDE.md](TOOL_GUIDE.md)，钩子见 [HOOK_GUIDE.md](HOOK_GUIDE.md)，军规与不变量见 [../AGENTS.md](../AGENTS.md)，文件会话的可执行契约见 [../tests/file_session.rs](../tests/file_session.rs)。
+相关文档：项目总览见 [../README.md](../README.md)，命令行见 [../CLI.md](../CLI.md)，工具开发见 [TOOL_GUIDE.md](TOOL_GUIDE.md)，钩子见 [HOOK_GUIDE.md](HOOK_GUIDE.md)，OpenAI 线格式逐字段合规审计见 [OPENAI-COMPLIANCE.md](OPENAI-COMPLIANCE.md)，军规与不变量见 [../AGENTS.md](../AGENTS.md)，文件会话的可执行契约见 [../tests/file_session.rs](../tests/file_session.rs)。
 
 ## 一、引入与 Feature 开关
 
 ```toml
 [dependencies]
-ratom = "0.2.2"   # 本地开发可改用 path
+ratom = "0.3.0"   # 本地开发可改用 path
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # 宿主自己的异步入口
 serde_json = "1"     # 自定义工具时解析参数
 ```
@@ -22,7 +22,7 @@ serde_json = "1"     # 自定义工具时解析参数
 只要纯循环内核：
 
 ```toml
-ratom = { version = "0.2.2", default-features = false }
+ratom = { version = "0.3.0", default-features = false }
 ```
 
 ## 二、入口
@@ -126,6 +126,9 @@ Message::images(vec![/* Part::Image */]); // 图片通道：本轮工具产出�
 - `messages()` 返回 `Arc<[Message]>`，内核与事件共享同一份载荷，克隆不复制消息体。
 - 每次请求前内核会对**副本**做 tool 配对规范化：assistant 后必须紧跟同 id 的 tool 结果，缺结果补 `工具调用未执行: 会话在结果返回前中断`，无出处的 tool 消息丢弃。内核自己的 `messages` 与事件流不被改写。
 - 图片通道上限：单图 10 MiB、长边压到 512，超出压成 JPEG；`read` 读图需 `.with_image_reading(true)`（`Toolkit`）。
+- `Part::Image { mime, data, detail }` 的 `detail` 是 `image_url.detail`（`auto` / `low` / `high` / `original`），非空才上线格式键；工具结果里的 `ImageData.detail` 会原样带过来。
+- `Message.refusal` 与 `content` 分列：模型拒答时 `content` 可能是空的，正文在 `refusal` 里。判断「是否给了答案」要两个都看。
+- `Usage` 除三个总数外还带 `prompt_tokens_details` / `completion_tokens_details`（缓存命中、缓存写入、音频、图片、文本、推理、推测接受/拒绝）；端点没报时是 `None`，用 `usage.cached_tokens()` / `usage.reasoning_tokens()` 取便捷值。**`None` 不等于 0**：计费侧应按全价算，不要假设「没报就是没缓存」。
 
 ## 七、模型配置
 
@@ -147,27 +150,39 @@ Message::images(vec![/* Part::Image */]); // 图片通道：本轮工具产出�
 
 ### 采样与生成参数（`ModelParams`）
 
-七个采样参数类型化聚合在 `ChatRequest.params`，只有一个 builder 入口 `.params(ModelParams)`；不提供七个散方法。`None`（`stop` 为空向量）表示不设置，线格式里对应键整个省略，因此默认参数下请求体与旧版逐键等价，严格 OpenAI 端点不会收到未知字段：
+19 个参数全部类型化聚合在 `ChatRequest.params`，只有一个 builder 入口 `.params(ModelParams)`，不为每个字段散出方法。`None`（`stop` 为空向量）表示不设置，线格式里对应键整个省略，因此默认参数下请求体与旧版逐键等价，严格 OpenAI 端点不会收到未知字段：
 
 ```rust
 use std::collections::BTreeMap;
-use ratom::{Agent, ModelParams};
-use serde_json::json;
+use ratom::{
+    Agent, ModelParams, ReasoningEffort, ResponseFormat, ServiceTier, ToolChoice, Verbosity,
+};
 
 let params = ModelParams {
-    max_tokens: Some(32),          // 生成 token 上限；None 不发 max_tokens
-    top_p: Some(0.9),              // nucleus sampling
-    top_k: Some(20),               // 厂商扩展（Ollama/vLLM）；官方 OpenAI 协议无此字段
-    seed: Some(42),                // 有符号整数种子
-    stop: vec!["\n".to_string()],   // 停止序列；空 Vec 不发 stop（线格式为数组）
+    // —— 采样 ——
+    max_tokens: Some(32),            // OpenAI 已弃用该键，新端点优先用 max_completion_tokens
+    top_p: Some(0.9),                // nucleus sampling
+    top_k: Some(20),                 // 厂商扩展（Ollama/vLLM）；官方 OpenAI 协议无此字段
+    seed: Some(42),                  // 有符号整数种子
+    stop: vec!["\n".to_string()],     // 空 Vec 不发 stop（线格式为数组）
     presence_penalty: Some(0.0),
     frequency_penalty: Some(0.0),
+    logit_bias: Some(BTreeMap::from([("50256".to_string(), -100)])),
+    // —— 生成控制 ——
+    max_completion_tokens: Some(512),
+    tool_choice: Some(ToolChoice::Function { name: "bash".into() }),
+    parallel_tool_calls: Some(false),
+    response_format: Some(ResponseFormat::JsonObject),
+    reasoning_effort: Some(ReasoningEffort::Low),
+    verbosity: Some(Verbosity::Medium),
+    // —— 运营/归因 ——
+    service_tier: Some(ServiceTier::Auto),
+    store: Some(false),
+    metadata: Some(BTreeMap::from([("trace".to_string(), "r-42".to_string())])),
+    safety_identifier: Some("user-hash".into()),
+    prompt_cache_key: Some("repo-digest".into()),
     // 端点专有/未类型化顶层键透传；默认空 map，不发任何额外键。
-    // 下例是 Ollama 0.40.25 的 /v1/chat/completions 实测有效的关思考键；
-    // 原生 /api/chat 用的是 think:false，二者不要混用到同一通道。
-    extra: BTreeMap::from([
-        ("reasoning_effort".to_string(), json!("none")),
-    ]),
+    extra: BTreeMap::new(),
 };
 
 let out = Agent::ask("用一句话介绍 Rust")
@@ -176,22 +191,33 @@ let out = Agent::ask("用一句话介绍 Rust")
     .await?;
 ```
 
+取值域都是枚举，写错在编译期就报：
+
+```rust
+ToolChoice::Auto | ToolChoice::None | ToolChoice::Required | ToolChoice::Function { name }
+ResponseFormat::Text | ResponseFormat::JsonObject | ResponseFormat::JsonSchema { name, schema, strict, description }
+ReasoningEffort::None | Minimal | Low | Medium | High | XHigh | Max
+ServiceTier::Auto | Default | Flex | Scale | Priority | Fast
+Verbosity::Low | Medium | High
+```
+
 - 参数随每个 `ChatRequest` 发给内置 `OpenAi`；注入自定义 `Llm` 时也能从 `req.params` 读到（含 `extra`）。
 - `top_k` 不是 OpenAI 官方 `/chat/completions` 字段，严格官方端点可能以未知字段返回 400；默认 `None` 不发送，只有目标端点确认支持时再设置。
 - `top_p` / 惩罚项的取值范围以目标端点校验为准；内核只在发送前拒绝无法编码为 JSON 数字的非有限浮点（`NaN` / 无穷大）。
+- `max_tokens` 与 `max_completion_tokens` 是两个独立键，内核不会自动替换；端点对哪个生效由厂商决定。
 
 #### 端点专有键透传（`extra`）
 
-`extra: BTreeMap<String, serde_json::Value>` 是「不用 `serde_json::Value` 当万能载荷」红线的唯一窄口径例外，只用于**端点专有或尚未类型化的请求体顶层键**（如 Ollama `/v1` 的 `reasoning_effort`，原生 `/api/chat` 的 `think`、`keep_alive`、`options`）：
+`extra: BTreeMap<String, serde_json::Value>` 是「不用 `serde_json::Value` 当万能载荷」红线的唯一窄口径例外，只用于**端点专有、尚无类型化字段的请求体顶层键**（如 Ollama 原生 `/api/chat` 的 `think`、`keep_alive`、`options`）：
 
 - 键会**平铺**到请求体顶层，与 `model` / `temperature` 等同级，不会嵌套成 `"extra": {...}`；`BTreeMap` 保证键序确定。
 - 默认空 map 不产生任何键，请求体与旧版逐键等价（不会多发 `"extra":{}`）。
-- 14 个保留键（`model` / `messages` / `tools` / `temperature` / `stream` / `stream_options` / `enable_thinking` / `max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty`）和空字符串键禁止放进 `extra`；冲突在发请求前本地返回 `LlmError::Protocol`，不会覆盖或重复发送。
+- 26 个保留键（`model` / `messages` / `tools` / `temperature` / `stream` / `stream_options` / `enable_thinking` / `max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty` / `logit_bias` / `max_completion_tokens` / `tool_choice` / `parallel_tool_calls` / `response_format` / `reasoning_effort` / `verbosity` / `service_tier` / `store` / `metadata` / `safety_identifier` / `prompt_cache_key`）和空字符串键禁止放进 `extra`；冲突在发请求前本地返回 `LlmError::Protocol`，不会覆盖或重复发送。
 - 端点是否识别这些键由宿主按目标端点负责；不识别时是忽略还是 400 取决于端点。
 
-> 思考开关随端点/通道而不同：`.thinking(false)` 只是**省略** `enable_thinking` 键，不会自动写入任何厂商键。2026-12-26 在本机 Ollama `0.40.25` 真图实测：`/v1/chat/completions` 上 `think:false`（原生 `/api/chat` 的键）与 `enable_thinking:false` 都没能清空 reasoning；该端点的有效开关是 `reasoning_effort:"none"`，可经 `extra` 透传。实测数字与端点差异见 [../CLI.md](../CLI.md)「端点专有键与思考开关」。
+> 思考开关随端点/通道而不同：`.thinking(false)` 只是**省略** `enable_thinking` 键，不会自动写入任何厂商键。2026-12-26 在本机 Ollama `0.40.25` 真图实测：`/v1/chat/completions` 上 `think:false`（原生 `/api/chat` 的键）与 `enable_thinking:false` 都没能清空 reasoning；该端点的有效开关是 `reasoning_effort:"none"`，现在它是类型化字段 `ModelParams::reasoning_effort`（CLI 为 `RATOM_REASONING_EFFORT=none`）。实测数字与端点差异见 [../CLI.md](../CLI.md)「端点专有键与思考开关」。
 
-- 库本身不读取 `RATOM_THINKING` / `RATOM_MAX_TOKENS` / `RATOM_EXTRA_JSON` 环境变量；这三个变量是自带 CLI 的进程级开关（`RATOM_EXTRA_JSON` 解析为 `ModelParams.extra`），见 [../CLI.md](../CLI.md)。
+- 库本身不读取 `RATOM_THINKING` / `RATOM_MAX_TOKENS` / `RATOM_REASONING_EFFORT` / `RATOM_EXTRA_JSON` 环境变量；这四个变量是自带 CLI 的进程级开关（`RATOM_EXTRA_JSON` 解析为 `ModelParams.extra`），见 [../CLI.md](../CLI.md)。
 
 内置 OpenAI 兼容客户端：
 
@@ -275,11 +301,13 @@ let agent = Toolkit::new(".")
 |---|---|
 | `ThinkingDelta(String)` | 思考增量（流式） |
 | `ContentDelta(String)` | 回答文本增量（流式） |
+| `RefusalDelta(String)` | 拒答增量（流式，不并入 `ContentDelta`） |
 | `ToolUseDelta(ToolCallDelta)` | 工具调用参数增量 |
 | `ThinkingDone` | 思考阶段结束 |
 | `TokenUsage { iteration, usage, duration }` | 每次 LLM 调用后 |
 | `LoopEnd { iteration }` | 一轮 Think-Act 结束 |
 | `ToolExecStart { name, call_id, args }` | 工具开始执行 |
+| `ToolOutputDelta { name, call_id, delta }` | 工具执行中的输出增量（只在订阅了事件时发） |
 | `ToolExecEnd { name, call_id, duration, success, result, error }` | 工具执行完成（问人路径不发） |
 | `MessageAppended(Arc<Message>)` | 本次事务内新产生一条消息 |
 | `NeedsInput(ExternalInputRequest)` | 工具要求人回答 |
@@ -290,11 +318,27 @@ let agent = Toolkit::new(".")
 
 序列化形态 `{"type": "...", "data": ...}`，`type` 是变体名的 snake_case。
 
+**工具输出增量是给人看的，不是给模型看的。** 工具用 `cx.write("...")` 推增量，内核攒够 256 字符发一片、总量封顶 200000 字符；回给模型的正文永远只有收尾那一整段 `ToolResult.text`，增量不进 `role=tool` 消息、不落盘。没订阅事件时内核不建通道，`cx.output()` 返回 `None`，工具侧写入是空操作——所以工具实现里可以放心写 `cx.write(...)`：
+
+```rust
+let out = Agent::ask("跑一遍测试")
+    .tool(Bash::new())
+    .on_event(|ev| {
+        if let Event::ToolOutputDelta { delta, .. } = ev {
+            print!("{delta}");          // 实时进度
+        }
+    })
+    .run()
+    .await?;
+```
+
+顺序保证：同一次调用的 `ToolExecStart` → 若干 `ToolOutputDelta` → `ToolExecEnd`，`ToolExecEnd` 永远最后（内核返回前先 flush）。
+
 事件顺序基线：
 
 | 路径 | 顺序 |
 |---|---|
-| 正常轮 | `ThinkingDelta*` → `ThinkingDone` → `ContentDelta*` → `TokenUsage` → `LoopEnd` →（有工具时）`ToolExecStart` / `ToolExecEnd` → 下一轮 |
+| 正常轮 | `ThinkingDelta*` → `ThinkingDone` → `ContentDelta*` / `RefusalDelta*` → `TokenUsage` → `LoopEnd` →（有工具时）`ToolExecStart` → `ToolOutputDelta*` → `ToolExecEnd` → 下一轮 |
 | 最终轮 | … → `FinalAnswer` → `Stop(Finished)` → `Complete` |
 | 问人 | … → `NeedsInput` → `Stop(NeedsInput)` → `Complete`（无 `ToolExecEnd`） |
 | 委派 | … → `Delegated` → `Stop(Delegated)` → `Complete`（无 `ToolExecEnd`） |

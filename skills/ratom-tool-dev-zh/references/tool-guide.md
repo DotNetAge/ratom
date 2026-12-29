@@ -235,6 +235,10 @@ async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError
 | `cx.run_id()` | 本次运行实例 ID |
 | `cx.is_cancelled()` | 是否已请求取消 |
 | `cx.cancelled().await` | 等待取消发生（可多次 await） |
+| `cx.write(text)` | 把执行过程中的增量推给观察者（`Event::ToolOutputDelta`）；没订阅者时是空操作，可放心调用 |
+| `cx.output()` | `Option<&OutputSink>`，要在推流前自己判断「有没有人在看」时用 |
+
+长耗时工具让过程可见：`for line in lines { cx.write(&line); }` —— 内核攒够 256 字符（`STREAM_FLUSH_CHARS`）才发一片，单次调用封顶 200000 字符（`TOOL_STREAM_MAX_CHARS`），超限后只再发一条提示；回给模型的仍是 `ToolResult.text` 那一整段，增量**不进** `role=tool` 消息、不落盘。
 
 注入配置示例（宿主侧）：
 

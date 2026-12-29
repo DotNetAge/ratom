@@ -109,7 +109,7 @@
     <line x1="840" y1="516" x2="1196" y2="516" stroke="#f4f6f9"/>
     <circle cx="843" cy="544" r="3" fill="#8b5cf6"/><text x="856" y="549" class="row">每轮拦截</text><text x="1196" y="549" text-anchor="end" class="code mono" fill="#7c3aed">LoopHook · BeforeLLM / AfterLLM</text>
     <line x1="840" y1="560" x2="1196" y2="560" stroke="#f4f6f9"/>
-    <circle cx="843" cy="588" r="3" fill="#8b5cf6"/><text x="856" y="593" class="row">事件观测</text><text x="1196" y="593" text-anchor="end" class="code mono" fill="#7c3aed">.on_event(...) · 14 种事件</text>
+    <circle cx="843" cy="588" r="3" fill="#8b5cf6"/><text x="856" y="593" class="row">事件观测</text><text x="1196" y="593" text-anchor="end" class="code mono" fill="#7c3aed">.on_event(...) · 16 种事件</text>
     <line x1="840" y1="604" x2="1196" y2="604" stroke="#f4f6f9"/>
     <circle cx="843" cy="632" r="3" fill="#8b5cf6"/><text x="856" y="637" class="row">运行控制</text><text x="1196" y="637" text-anchor="end" class="code mono" fill="#7c3aed">Registry · RunHandle · 取消</text>
     <line x1="840" y1="648" x2="1196" y2="648" stroke="#f4f6f9"/>

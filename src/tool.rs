@@ -94,6 +94,8 @@ pub struct ImageData {
     pub mime: String,
     /// base64 编码的图片数据。
     pub data: Arc<str>,
+    /// 视觉细节档位（`auto` / `low` / `high` / `original`）；`None` 时线格式省略。
+    pub detail: Option<String>,
 }
 
 /// 头尾保留截断：字符数超过 `max_chars` 时保留头尾、省略中间，插入 `marker`。

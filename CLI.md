@@ -76,18 +76,19 @@ ratom --version
 | `RATOM_LANG` | 模型面与终端文案语言：`zh` / `zh-cn` / `cn` / `chinese` 为中文，其余或未设置为英文 | 未设置（英文） |
 | `RATOM_THINKING` | CLI 思考开关：仅 `0` / `false` / `off`（忽略首尾空白与大小写）关闭思考；未设置、空串或其它任何取值（含 `1`/`true`/`on`）都保持默认开启 | 开启 |
 | `RATOM_MAX_TOKENS` | 单次请求的生成 token 上限，正整数（`u32`）；空串、`0`、负数、小数、非数字或溢出值一律视为未设置，不发送 `max_tokens` | 未设置（不发该键，由端点默认值决定） |
-| `RATOM_EXTRA_JSON` | 请求体顶层键的 JSON 对象（端点专有或尚未类型化的扩展，如 Ollama `/v1` 的 `{"reasoning_effort":"none"}`），解析为 `ModelParams.extra` 并**平铺**进请求体；未设置或空串视为不附加。非法 JSON、顶层不是对象、空对象 `{}`、含保留键（见下）一律 exit 1 并打印中英双语错误与下一步，**不会静默忽略** | 未设置（空 map，请求体与旧版逐键等价） |
+| `RATOM_REASONING_EFFORT` | 思考强度，映射类型化字段 `ModelParams::reasoning_effort`：`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`（忽略首尾空白与大小写）；其它取值视为未设置，不发送该键 | 未设置 |
+| `RATOM_EXTRA_JSON` | 请求体顶层键的 JSON 对象（端点专有扩展，如 Ollama 原生 `/api/chat` 的 `{"think":false}`、`{"keep_alive":"5m"}`），解析为 `ModelParams.extra` 并**平铺**进请求体；未设置或空串视为不附加。非法 JSON、顶层不是对象、空对象 `{}`、含保留键（见下）一律 exit 1 并打印中英双语错误与下一步，**不会静默忽略** | 未设置（空 map，请求体与旧版逐键等价） |
 
-- 前四个变量（`RATOM_BASE_URL` / `RATOM_API_KEY` / `RATOM_MODEL` / `RATOM_LANG`）是库层与 CLI 共用的配置；后三个（`RATOM_THINKING` / `RATOM_MAX_TOKENS` / `RATOM_EXTRA_JSON`）**只由 CLI 解析**，库本身不读取它们——宿主程序请用 `Agent::thinking(...)` 与 `Agent::params(ModelParams { max_tokens: .., extra: .., .. })` 显式设置。
+- 前四个变量（`RATOM_BASE_URL` / `RATOM_API_KEY` / `RATOM_MODEL` / `RATOM_LANG`）是库层与 CLI 共用的配置；后四个（`RATOM_THINKING` / `RATOM_MAX_TOKENS` / `RATOM_REASONING_EFFORT` / `RATOM_EXTRA_JSON`）**只由 CLI 解析**，库本身不读取它们——宿主程序请用 `Agent::thinking(...)` 与 `Agent::params(ModelParams { max_tokens: .., extra: .., .. })` 显式设置。
 - 变量为空字符串时等同于未设置，回退到默认值（`RATOM_EXTRA_JSON=""` 视为空 map，不报错）。
 - 所有变量都在每次运行时读取，修改后无需重新安装。
 - `RATOM_LANG` 同时改变发给**模型**的文案（工具描述、参数说明、错误回执、结果标记）与屏幕上的 CLI 输出标签。默认英文；跑中文模型时设 `RATOM_LANG=zh`。
 - 默认端点面向本机 Ollama；接入其他服务时同时设置 `RATOM_BASE_URL` 与 `RATOM_API_KEY`，并确认模型名存在。
 - 端点的请求路径固定为 `<base_url>/chat/completions`，`base_url` 末尾多余的 `/` 会被去掉。
-- `RATOM_THINKING=0` 在请求体中的实际线格式是**省略** `enable_thinking` 键（库的既有约定：开启时发 `"enable_thinking":true`，关闭时不发该键），而不是发 `"enable_thinking":false`。它**不会**自动发送任何厂商键。在本机 Ollama `0.40.25` 的 `/v1/chat/completions` 上，仅省略 `enable_thinking` 并不能停思考，实测有效的 `/v1` 开关是 `reasoning_effort:"none"`（经 `RATOM_EXTRA_JSON` 透传）；原生 `/api/chat` 的 `think:false` 不被 `/v1` 识别，详见下文「端点专有键与思考开关」。
-- `RATOM_MAX_TOKENS` 只设置 `max_tokens` 一个字段；`top_p` / `top_k` / `seed` / `stop` / 惩罚项等其它 `ModelParams` 字段 CLI 没有环境变量入口，需要在宿主代码中通过 `Agent::params(...)` 设置。
-- `RATOM_EXTRA_JSON` 的键是请求体**顶层键**（端点专有键或尚未类型化的标准扩展），值为任意 JSON（字符串、数字、布尔、数组、嵌套对象均可），与 `model` / `messages` / `temperature` 等同级，不会嵌套成 `extra` 对象。保留键共 14 个，禁止经此覆盖或重复：`model`、`messages`、`tools`、`temperature`、`stream`、`stream_options`、`enable_thinking`、`max_tokens`、`top_p`、`top_k`、`seed`、`stop`、`presence_penalty`、`frequency_penalty`；空字符串键同样拒绝。错误在发起网络请求前打印到标准错误（中英双语）并以退出码 `1` 结束。
-- `RATOM_EXTRA_JSON` 只负责把键原样送达请求体，**不保证端点识别或生效**：哪些键有效取决于端点、版本与模型。例如 Ollama 原生 `/api/chat` 用 `think:false`，而 OpenAI 兼容 `/v1/chat/completions` 用 `reasoning_effort:"none"`；不要把一个端点的键照搬到另一个通道。
+- `RATOM_THINKING=0` 在请求体中的实际线格式是**省略** `enable_thinking` 键（库的既有约定：开启时发 `"enable_thinking":true`，关闭时不发该键），而不是发 `"enable_thinking":false`。它**不会**自动发送任何厂商键。在本机 Ollama `0.40.25` 的 `/v1/chat/completions` 上，仅省略 `enable_thinking` 并不能停思考，实测有效的 `/v1` 开关是 `reasoning_effort:"none"`（CLI 现由 `RATOM_REASONING_EFFORT=none` 设置，它是类型化字段，不再能放进 `RATOM_EXTRA_JSON`）；原生 `/api/chat` 的 `think:false` 不被 `/v1` 识别，详见下文「端点专有键与思考开关」。
+- `RATOM_MAX_TOKENS` 只设置 `max_tokens` 一个字段；`top_p` / `top_k` / `seed` / `stop` / 惩罚项 / `tool_choice` / `response_format` 等其它 `ModelParams` 字段 CLI 没有环境变量入口，需要在宿主代码中通过 `Agent::params(...)` 设置。
+- `RATOM_EXTRA_JSON` 的键是请求体**顶层键**（端点专有键或尚未类型化的标准扩展），值为任意 JSON（字符串、数字、布尔、数组、嵌套对象均可），与 `model` / `messages` / `temperature` 等同级，不会嵌套成 `extra` 对象。保留键共 27 个，禁止经此覆盖或重复：`model`、`messages`、`tools`、`temperature`、`stream`、`stream_options`、`enable_thinking`、`max_tokens`、`top_p`、`top_k`、`seed`、`stop`、`presence_penalty`、`frequency_penalty`、`logit_bias`、`max_completion_tokens`、`tool_choice`、`parallel_tool_calls`、`response_format`、`reasoning_effort`、`verbosity`、`service_tier`、`store`、`metadata`、`safety_identifier`、`prompt_cache_key`、`refusal`；空字符串键同样拒绝。错误在发起网络请求前打印到标准错误（中英双语）并以退出码 `1` 结束。
+- `RATOM_EXTRA_JSON` 只负责把键原样送达请求体，**不保证端点识别或生效**：哪些键有效取决于端点、版本与模型。例如 Ollama 原生 `/api/chat` 用 `think:false`，而 OpenAI 兼容 `/v1/chat/completions` 用 `reasoning_effort:"none"`（走 `RATOM_REASONING_EFFORT`，不进 `RATOM_EXTRA_JSON`）；不要把一个端点的键照搬到另一个通道。
 
 示例：
 
@@ -96,9 +97,9 @@ ratom --version
 RATOM_MODEL=qwen3.5:2b ratom "用一句话介绍 Rust"
 
 # 关闭思考并限制生成长度（纯 CPU 上避免思考模型无界跑几百秒）
-# RATOM_THINKING=0 只省略 enable_thinking；Ollama /v1 上还要透传 reasoning_effort=none 才真正停思考
+# RATOM_THINKING=0 只省略 enable_thinking；Ollama /v1 上还要设 RATOM_REASONING_EFFORT=none 才真正停思考
 RATOM_MODEL=qwen3.5:2b RATOM_THINKING=0 RATOM_MAX_TOKENS=64 \
-  RATOM_EXTRA_JSON='{"reasoning_effort":"none"}' \
+  RATOM_REASONING_EFFORT=none \
   ratom "用一句话介绍 Rust"
 
 # 把仓库里的文本文件内联进问题，并附一张图片
@@ -124,7 +125,7 @@ CLI 启动时读取**当前工作目录**下的 `AGENTS.md`：
 
 ## 固定行为
 
-CLI 直接使用库的默认配置，除 `RATOM_THINKING`、`RATOM_MAX_TOKENS` 与 `RATOM_EXTRA_JSON` 外不暴露其它参数开关：
+CLI 直接使用库的默认配置，除 `RATOM_THINKING`、`RATOM_MAX_TOKENS`、`RATOM_REASONING_EFFORT` 与 `RATOM_EXTRA_JSON` 外不暴露其它参数开关：
 
 | 参数 | 取值 | 是否可通过环境变量覆盖 |
 |---|---|---|
@@ -133,7 +134,8 @@ CLI 直接使用库的默认配置，除 `RATOM_THINKING`、`RATOM_MAX_TOKENS` �
 | 最大思考轮数 | `30` | 否 |
 | 思考模式（`enable_thinking`） | 默认开启；`RATOM_THINKING=0/false/off` 时关闭（线格式为省略该键） | 是，仅上述三个关闭值；**不写厂商键** |
 | 生成 token 上限 `max_tokens` | 默认不发送（由端点决定）；`RATOM_MAX_TOKENS=<正整数>` 时发送 | 是，仅正整数 |
-| 端点专有/未类型化顶层键（如 Ollama `/v1` 的 `reasoning_effort`） | 默认不发送（`extra` 为空 map）；`RATOM_EXTRA_JSON='{"键":值}'` 时平铺进请求体 | 是，仅一个非空 JSON 对象；保留键、空对象、非法 JSON 被拒绝（exit 1） |
+| 思考强度 `reasoning_effort` | 默认不发送；`RATOM_REASONING_EFFORT=<none|minimal|low|medium|high|xhigh|max>` 时发送 | 是，仅上述七个线值 |
+| 端点专有顶层键（如 Ollama 原生 `/api/chat` 的 `think`） | 默认不发送（`extra` 为空 map）；`RATOM_EXTRA_JSON='{"键":值}'` 时平铺进请求体 | 是，仅一个非空 JSON 对象；保留键、空对象、非法 JSON 被拒绝（exit 1） |
 | 其它采样参数（`top_p`/`top_k`/`seed`/`stop`/`presence_penalty`/`frequency_penalty`） | 全部缺省、线格式省略 | 否（需用库 `Agent::params(ModelParams { .. })`） |
 | 流式输出 | 始终开启 | 否 |
 | 系统提示 | 自动加载当前工作目录的 `AGENTS.md`（存在且非空时） | 否 |
@@ -231,8 +233,8 @@ RATOM_MODEL=qwen3.5:2b ratom "用一句话介绍 Rust"
 # 关闭思考 + 限长，避免纯 CPU 上思考无界生成
 RATOM_THINKING=0 RATOM_MAX_TOKENS=64 RATOM_MODEL=qwen3.5:2b ratom "用一句话介绍 Rust"
 
-# Ollama /v1 上真正停止思考：RATOM_THINKING=0 只省略 enable_thinking，还要透传 reasoning_effort=none
-RATOM_EXTRA_JSON='{"reasoning_effort":"none"}' RATOM_THINKING=0 RATOM_MAX_TOKENS=400 \
+# Ollama /v1 上真正停止思考：RATOM_THINKING=0 只省略 enable_thinking，还要设 RATOM_REASONING_EFFORT=none
+RATOM_REASONING_EFFORT=none RATOM_THINKING=0 RATOM_MAX_TOKENS=400 \
   RATOM_MODEL=minicpm-v4.6:latest ratom -i /tmp/a_Q版.jpg "用中文写一句50字以内的相册描述"
 
 # 内联一个 UTF-8 文本文件并提问（文件超长会在 25000 字符处头尾截断）
@@ -262,7 +264,7 @@ ratom -f a.md "先读这个" -f b.md "再读这个" -i c.png "最后看图"
 
 - Ollama 官方文档的 `/v1/chat/completions` 支持字段表包含 `reasoning_effort` / `reasoning` / `effort`，**不包含** `think` 与 `enable_thinking`；`think` 记载在原生 `/api/chat`（与 `/api/generate`）以及 `/v1/responses` 扩展下。来源：<https://docs.ollama.com/api/openai-compatibility>、<https://docs.ollama.com/capabilities/thinking.md>。
 - `/api/show` 元数据：`qwen3.5:2b` 为 `thinking.values=[false,true]`（支持布尔关闭）；`minicpm-v4.6:latest` 的 `thinking` 为 `null`（无关闭值元数据，文档说明这类模型可能沿用自身行为，不能关闭时降到最低档）。
-- 因此在 CLI 使用的 `/v1` 通道上，`RATOM_THINKING=0`（省略 `enable_thinking`）与 `RATOM_EXTRA_JSON='{"think":false}'` 都**没有**清空 reasoning；实测有效的 `/v1` 开关是 `RATOM_EXTRA_JSON='{"reasoning_effort":"none"}'`（布尔模型上 `"none"` 映射为 `false`）。
+- 因此在 CLI 使用的 `/v1` 通道上，`RATOM_THINKING=0`（省略 `enable_thinking`）与 `RATOM_EXTRA_JSON='{"think":false}'` 都**没有**清空 reasoning；实测有效的 `/v1` 开关是 `RATOM_REASONING_EFFORT=none`（等价线格式 `reasoning_effort:"none"`，布尔模型上 `"none"` 映射为 `false`）。
 
 ### 表 A：`minicpm-v4.6:latest`（CLI 默认模型），热缓存配对
 
@@ -305,7 +307,7 @@ RATOM_THINKING=0 RATOM_MAX_TOKENS=400 \
 
 # 同一透传通道换成 /v1 有效键：rc=0，real 1.64s，无思考段，正文含看图细节
 RATOM_THINKING=0 RATOM_MAX_TOKENS=400 \
-  RATOM_EXTRA_JSON='{"reasoning_effort":"none"}' \
+  RATOM_REASONING_EFFORT=none \
   ratom -i /tmp/bega-ai/a_Q版.jpg "用中文写一句50字以内的相册描述"
 ```
 
@@ -318,7 +320,7 @@ Thinking: 这是一位色彩斑斓的动漫女孩，青绿色头发上缀满五�
 Answer: 这是一位色彩斑斓的动漫女孩，青绿色头发上缀满五彩花朵，眼睛 sparkle，身穿印花服饰，传递着童话般的梦幻感。
 ```
 
-配置错误在发请求前 exit 1（中英双语，`RATOM_LANG` 只决定先后顺序，两种语言都打印）：`RATOM_EXTRA_JSON='{}'`（空对象）、`'{"model":"evil"}'`（保留键）、`'{not-json'`（非法 JSON）均为退出码 `1`，stderr 含下一步与 `reasoning_effort` 示例；完整输出见验收 artifacts 的 `r6/cli-*.log`。
+配置错误在发请求前 exit 1（中英双语，`RATOM_LANG` 只决定先后顺序，两种语言都打印）：`RATOM_EXTRA_JSON='{}'`（空对象）、`'{"model":"evil"}'`（保留键）、`'{not-json'`（非法 JSON）均为退出码 `1`，stderr 含下一步与 `RATOM_REASONING_EFFORT` 提示；完整输出见验收 artifacts 的 `r6/cli-*.log`。
 
 ### 与此前一手数字的关系
 
@@ -345,4 +347,4 @@ Answer: 这是一位色彩斑斓的动漫女孩，青绿色头发上缀满五彩
 - 以上「200」只证明**该 Ollama 版本不拒绝这些键**，不代表所有 OpenAI 兼容端点都接受。`top_k` 不是官方 OpenAI 线协议字段，严格端点可能返回 400；因此库的默认值是 `None`（线格式省略），只有确认端点支持时才通过 `ModelParams.top_k` 设置。
 - 库在发送前会拒绝 `top_p` / `presence_penalty` / `frequency_penalty` 的非有限浮点（`NaN` / 无穷大），因为 serde 会把它们序列化成 `null`，而端点通常要求数字；这是本地错误（`LlmError::Protocol`），不会发出请求。库**不**做端点取值范围裁剪（例如不强制 `top_p∈[0,1]`），范围合法性由端点判定。
 - **思考开关已有真图对照结论（2026-12-26）**：早先在 `max_tokens=16/32` 小预算下观察到 `enable_thinking:false`、`think:false`、`/no_think` 的 `reasoning` 仍非空、`content` 为空且 `finish_reason="length"`，当时因预算太小标记为未验。本单给足 `max_tokens=400` 并用真图同问对照后确认：在 Ollama `0.40.25` 的 `/v1/chat/completions` 上，`enable_thinking:false` 与顶层 `think:false` 均不能清空 reasoning（`think` 属原生 `/api/chat` 与 `/v1/responses`），而 `reasoning_effort:"none"` 可将其压到 0；详见上文「端点专有键与思考开关」。库仍只按既有约定发送 `enable_thinking`（开启为 `true`，关闭为省略），`reasoning_effort` 等扩展键经 `ModelParams.extra` / `RATOM_EXTRA_JSON` 透传，不做内置字段。
-- 表中没有覆盖 `response_format` 与 `reasoning_effort`：这两个字段不在本次 `ModelParams` 范围内，库不会发送。
+- 本节实测表早于 `response_format` / `reasoning_effort` 等 12 个字段类型化进 `ModelParams`（0.3.0）；现在它们能被发送，但**仍未在本机 Ollama 上逐键实测**，标「未验」。

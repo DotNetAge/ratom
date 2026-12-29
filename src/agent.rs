@@ -24,6 +24,7 @@ use crate::lang::{Lang, pick};
 use crate::llm::OpenAi;
 use crate::llm::{ChatRequest, Chunk, Llm, ModelParams};
 use crate::message::{Message, Part, Role, ToolCall, ToolCallDelta, ToolSpec, Usage};
+use crate::output::{OutputSink, TOOL_STREAM_MAX_CHARS};
 #[cfg(feature = "control")]
 use crate::runtime::Registry;
 use crate::runtime::{RunId, new_run_id};
@@ -734,7 +735,7 @@ async fn exec_loop(
                                 )
                             )
                         });
-                        async move { exec_one(exec, cx, &call.name, parsed).await }
+                        async move { exec_one(exec, cx, call, parsed, &cfg.on_event).await }
                     });
                     let outcomes = futures::future::join_all(futs).await;
                     // 批次内任一调用被取消：整批丢弃，按取消返回。
@@ -788,7 +789,7 @@ async fn exec_loop(
                     let outcome = exec_one(
                         exec,
                         cx,
-                        &call.name,
+                        call,
                         parsed.map_err(|e| {
                             format!(
                                 "{}: {e}",
@@ -799,6 +800,7 @@ async fn exec_loop(
                                 )
                             )
                         }),
+                        &cfg.on_event,
                     )
                     .await;
                     if matches!(outcome, CallOutcome::Cancelled) {
@@ -919,25 +921,54 @@ fn plan_batches(exec: &dyn ToolExecutor, calls: &[ToolCall]) -> Vec<Batch> {
 }
 
 /// 执行一次工具调用：参数解析失败 → 失败；panic → 引导文本；取消 → `Cancelled`。
+///
+/// 执行期间给这份上下文绑一个 [`OutputSink`]：工具写进去的增量立刻变成
+/// `Event::ToolOutputDelta`，收尾前 `flush` 干净，`ToolExecEnd` 永远在最后一条增量之后。
 async fn exec_one(
     exec: &dyn ToolExecutor,
     cx: &RunCx,
-    name: &str,
+    call: &ToolCall,
     parsed: Result<Value, String>,
+    on_event: &Option<EventFn>,
 ) -> CallOutcome {
     let args = match parsed {
         Ok(args) => args,
         Err(e) => return CallOutcome::Failed(e),
     };
+    // 没有订阅者就不建通道：不订阅事件的宿主不为别人的观察成本付费。
+    let sink = on_event.as_ref().map(|f| {
+        let f = Arc::clone(f);
+        let name = call.name.clone();
+        let call_id = call.id.clone();
+        let emit: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |delta: String| {
+            f(Event::ToolOutputDelta {
+                name: name.clone(),
+                call_id: call_id.clone(),
+                delta,
+            });
+        });
+        OutputSink::new(
+            call.name.clone(),
+            call.id.clone(),
+            emit,
+            TOOL_STREAM_MAX_CHARS,
+        )
+    });
+    let call_cx = cx.with_output(sink.clone());
     // 异步 future 的 panic 只在 poll 时抛出：catch_unwind 兜住并转成引导文本，run 不中断。
-    let fut = Box::pin(AssertUnwindSafe(exec.execute(cx, name, args)).catch_unwind());
+    let fut = Box::pin(AssertUnwindSafe(exec.execute(&call_cx, &call.name, args)).catch_unwind());
     let cancel_fut = Box::pin(cx.cancelled());
-    match select(fut, cancel_fut).await {
+    let outcome = match select(fut, cancel_fut).await {
         Either::Left((Ok(Ok(outcome)), _)) => CallOutcome::Done(outcome),
         Either::Left((Ok(Err(e)), _)) => CallOutcome::Failed(e.to_string()),
-        Either::Left((Err(panic), _)) => CallOutcome::Failed(panic_guide(name, &*panic)),
+        Either::Left((Err(panic), _)) => CallOutcome::Failed(panic_guide(&call.name, &*panic)),
         Either::Right(_) => CallOutcome::Cancelled,
+    };
+    // 收尾前把缓冲的发干净：`ToolExecEnd` 之后不该再有本调用的增量。
+    if let Some(sink) = &sink {
+        sink.flush();
     }
+    outcome
 }
 
 /// panic payload 转引导文本（保留 panic 文本作为现场）。
@@ -1040,6 +1071,7 @@ fn flush_images(
         .map(|img| Part::Image {
             mime: img.mime.into(),
             data: img.data,
+            detail: img.detail.map(Into::into),
         })
         .collect();
     append_message(on_event, messages, Message::images(parts));
@@ -1241,6 +1273,10 @@ async fn round_once(
                 acc.push_reasoning(&s);
                 emit(&cfg.on_event, Event::ThinkingDelta(s));
             }
+            Chunk::Refusal(s) => {
+                acc.push_refusal(&s);
+                emit(&cfg.on_event, Event::RefusalDelta(s));
+            }
             Chunk::ToolCall(delta) => {
                 emit_with(&cfg.on_event, || Event::ToolUseDelta(delta.clone()));
                 acc.merge_tool_delta(delta);
@@ -1267,6 +1303,7 @@ async fn round_once(
 struct MessageAcc {
     content: String,
     reasoning: String,
+    refusal: String,
     tool_calls: Vec<Option<ToolCallAcc>>,
     /// 出现越界 index：交由 `round()` 转成协议错误，不静默丢弃。
     overflow: bool,
@@ -1286,6 +1323,10 @@ impl MessageAcc {
 
     fn push_reasoning(&mut self, s: &str) {
         self.reasoning.push_str(s);
+    }
+
+    fn push_refusal(&mut self, s: &str) {
+        self.refusal.push_str(s);
     }
 
     fn merge_tool_delta(&mut self, delta: ToolCallDelta) {
@@ -1338,6 +1379,11 @@ impl MessageAcc {
                 None
             } else {
                 Some(self.reasoning.into())
+            },
+            refusal: if self.refusal.is_empty() {
+                None
+            } else {
+                Some(self.refusal.into())
             },
             tool_calls,
             tool_call_id: None,
@@ -1395,6 +1441,7 @@ async fn read_image_part(path: &std::path::Path) -> Result<Part, Error> {
         Ok(Part::Image {
             mime: mime.into(),
             data: data.into(),
+            detail: None,
         })
     }
     #[cfg(target_arch = "wasm32")]
@@ -1651,11 +1698,13 @@ mod tests {
         match ev {
             Event::ThinkingDelta(_) => "thinking_delta",
             Event::ContentDelta(_) => "content_delta",
+            Event::RefusalDelta(_) => "refusal_delta",
             Event::ToolUseDelta(_) => "tool_use_delta",
             Event::ThinkingDone => "thinking_done",
             Event::TokenUsage { .. } => "token_usage",
             Event::LoopEnd { .. } => "loop_end",
             Event::ToolExecStart { .. } => "tool_exec_start",
+            Event::ToolOutputDelta { .. } => "tool_output_delta",
             Event::ToolExecEnd { .. } => "tool_exec_end",
             Event::MessageAppended(_) => "message_appended",
             Event::NeedsInput(_) => "needs_input",
@@ -1717,6 +1766,48 @@ mod tests {
                 .to_string();
             *self.called.lock().unwrap() = Some(text.clone());
             Ok(ToolResult::text(text))
+        }
+    }
+
+    /// 边执行边写增量的工具：验证增量事件落在 start 与 end 之间。
+    struct StreamTool {
+        /// 记录 `cx.output()` 是否为空（没有订阅者时应当为空）。
+        saw_channel: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl StreamTool {
+        fn new() -> (Self, Arc<Mutex<Option<bool>>>) {
+            let saw = Arc::new(Mutex::new(None));
+            (
+                Self {
+                    saw_channel: saw.clone(),
+                },
+                saw,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl Tool for StreamTool {
+        fn name(&self) -> &str {
+            "stream"
+        }
+        fn description(&self, _lang: Lang) -> &str {
+            "边做边报进度"
+        }
+        fn parameters(&self, _lang: Lang) -> Value {
+            json!({"type": "object"})
+        }
+        async fn execute(&self, cx: &RunCx, _args: Value) -> Result<ToolResult, BoxError> {
+            let has = cx.output().is_some();
+            *self.saw_channel.lock().unwrap() = Some(has);
+            cx.write("正在编译…\n");
+            cx.write("完成：0 error\n");
+            if has {
+                // 有订阅者时收尾前 flush，增量才不会被吞在缓冲里。
+                cx.output().unwrap().flush();
+            }
+            Ok(ToolResult::text("ok"))
         }
     }
 
@@ -1906,6 +1997,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_output_deltas_ride_between_start_and_end() {
+        let (tool, saw) = StreamTool::new();
+        let mock = MockLlm::new(vec![
+            tool_chunks("call_1", "stream", "{}"),
+            content_chunks("done"),
+        ]);
+        let (events, sink) = recorder();
+        Agent::ask("hello")
+            .tool(tool)
+            .llm(mock)
+            .max_iterations(3)
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap();
+
+        assert_eq!(*saw.lock().unwrap(), Some(true), "有订阅者时必须建通道");
+        let events = events.lock().unwrap();
+        let start = events
+            .iter()
+            .position(|e| matches!(e, Event::ToolExecStart { .. }))
+            .expect("应有 tool_exec_start");
+        let end = events
+            .iter()
+            .position(|e| matches!(e, Event::ToolExecEnd { .. }))
+            .expect("应有 tool_exec_end");
+        let deltas: Vec<&Event> = events
+            .iter()
+            .filter(|e| matches!(e, Event::ToolOutputDelta { .. }))
+            .collect();
+        assert!(!deltas.is_empty(), "增量事件不得为空");
+        // 顺序：start → 所有增量 → end（收尾前 flush 干净）
+        let first_delta = events
+            .iter()
+            .position(|e| matches!(e, Event::ToolOutputDelta { .. }))
+            .unwrap();
+        let last_delta = events
+            .iter()
+            .rposition(|e| matches!(e, Event::ToolOutputDelta { .. }))
+            .unwrap();
+        assert!(
+            start < first_delta && last_delta < end,
+            "增量必须落在 start 与 end 之间"
+        );
+
+        let joined: String = deltas
+            .iter()
+            .map(|e| match e {
+                Event::ToolOutputDelta {
+                    name,
+                    call_id,
+                    delta,
+                } => {
+                    assert_eq!(name, "stream");
+                    assert_eq!(call_id, "call_1");
+                    delta.clone()
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            joined, "正在编译…\n完成：0 error\n",
+            "拼接后应等于工具写进去的全部增量"
+        );
+
+        // 正文仍然是收尾时那一整段，不是增量拼出来的
+        match &events[end] {
+            Event::ToolExecEnd { result, .. } => assert_eq!(result, "ok"),
+            other => panic!("意外事件: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_output_is_silent_without_an_event_sink() {
+        let (tool, saw) = StreamTool::new();
+        let mock = MockLlm::new(vec![
+            tool_chunks("call_1", "stream", "{}"),
+            content_chunks("done"),
+        ]);
+        Agent::ask("hello")
+            .tool(tool)
+            .llm(mock)
+            .max_iterations(3)
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(
+            *saw.lock().unwrap(),
+            Some(false),
+            "没有订阅者时不应建通道（write 是空操作）"
+        );
+    }
+
+    #[tokio::test]
     async fn golden_tool_loop_event_sequence() {
         let (echo, called) = EchoTool::new();
         let mock = MockLlm::new(vec![
@@ -2076,6 +2261,8 @@ mod tests {
             prompt_tokens: 10,
             completion_tokens: 2,
             total_tokens: 12,
+
+            ..Usage::default()
         };
         let mock = MockLlm::new(vec![vec![
             Chunk::Content("hel".into()),
@@ -2232,7 +2419,7 @@ mod tests {
         assert_eq!(msgs[1].role, Role::User);
         assert_eq!(msgs[1].content.len(), 2);
         match &msgs[1].content[1] {
-            Part::Image { mime, data } => {
+            Part::Image { mime, data, .. } => {
                 assert_eq!(mime.as_ref(), "image/png");
                 assert_eq!(data.as_ref(), base64_encode(&png));
             }
@@ -2262,6 +2449,8 @@ mod tests {
             presence_penalty: Some(0.1),
             frequency_penalty: Some(-0.2),
             extra: Default::default(),
+
+            ..ModelParams::default()
         };
         Agent::ask("hi")
             .params(params.clone())
@@ -2306,6 +2495,7 @@ mod tests {
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                refusal: None,
             },
         ];
         Agent::ask("当前问题")
@@ -2359,6 +2549,7 @@ mod tests {
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                refusal: None,
             },
         ];
         Agent::resume(history)
@@ -2425,6 +2616,7 @@ mod tests {
                 })
                 .collect(),
             tool_call_id: None,
+            refusal: None,
         }
     }
 
@@ -2709,11 +2901,13 @@ mod tests {
             prompt_tokens: 5,
             completion_tokens: 1,
             total_tokens: 6,
+            ..Usage::default()
         };
         let u2 = Usage {
             prompt_tokens: 7,
             completion_tokens: 2,
             total_tokens: 9,
+            ..Usage::default()
         };
         let (echo, _) = EchoTool::new();
         let mock = MockLlm::new(vec![
@@ -2750,7 +2944,8 @@ mod tests {
             Usage {
                 prompt_tokens: 12,
                 completion_tokens: 3,
-                total_tokens: 15
+                total_tokens: 15,
+                ..Usage::default()
             }
         );
         let events = events.lock().unwrap();
@@ -3666,6 +3861,7 @@ mod tests {
                 images: vec![ImageData {
                     mime: "image/png".into(),
                     data: Arc::from("QUJD"),
+                    detail: None,
                 }],
                 request: None,
             })
@@ -3717,7 +3913,7 @@ mod tests {
         assert_eq!(img_msg.role, Role::User, "图片应作为独立 user 消息追加");
         assert_eq!(img_msg.content.len(), 1);
         match &img_msg.content[0] {
-            Part::Image { mime, data } => {
+            Part::Image { mime, data, .. } => {
                 assert_eq!(mime.as_ref(), "image/png");
                 assert_eq!(data.as_ref(), "QUJD");
             }
@@ -4137,11 +4333,13 @@ mod tests {
                     arguments: "{}".into(),
                 }],
                 tool_call_id: None,
+                refusal: None,
             },
             Message::tool("c1", "文本"),
             Message::images(vec![Part::Image {
                 mime: "image/png".into(),
                 data: "QUJD".into(),
+                detail: None,
             }]),
         ];
         assert_eq!(

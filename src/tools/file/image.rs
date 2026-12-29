@@ -92,6 +92,7 @@ pub(super) fn read_image(
             image: ImageData {
                 mime: mime.to_string(),
                 data: base64_encode(bytes).into(),
+                detail: None,
             },
         };
     }
@@ -121,6 +122,8 @@ pub(super) fn read_image(
             image: ImageData {
                 mime: "image/jpeg".to_string(),
                 data: base64_encode(&jpeg).into(),
+                // 这里已经按 detail=high 压过一遍，回传时不再要求端点二次压缩。
+                detail: Some("high".to_string()),
             },
         },
         Err(_) => ImageRead {
@@ -144,6 +147,7 @@ pub(super) fn read_image(
             image: ImageData {
                 mime: mime.to_string(),
                 data: base64_encode(bytes).into(),
+                detail: None,
             },
         },
     }
@@ -296,6 +300,7 @@ mod tests {
         let img = ImageData {
             mime: "image/png".into(),
             data: Arc::from("QUJD"),
+            detail: None,
         };
         let cloned = img.clone();
         assert!(Arc::ptr_eq(&img.data, &cloned.data));

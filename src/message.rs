@@ -51,6 +51,11 @@ pub enum Part {
     Image {
         /// MIME 类型，如 `image/png`。
         mime: Arc<str>,
+        /// 视觉细节档位（`auto` / `low` / `high` / `original`）；`None` 时线格式省略该键。
+        ///
+        /// 严格照 OpenAI `image_url.detail` 的取值；端点不认识这个值的，由它自己拒。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<Arc<str>>,
         /// base64 编码的图片数据。
         ///
         /// 用 `Arc<str>` 而非 `String`：图片是上下文里唯一体积可达兆级的字段，
@@ -97,7 +102,88 @@ pub struct ToolSpec {
     pub parameters: Value,
 }
 
+/// 输入侧的 token 明细（OpenAI `prompt_tokens_details`）。
+///
+/// 全部可缺省：端点不返回明细时整字段省略，预算与计费退回三数口径。
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptTokensDetails {
+    /// 命中前缀缓存的输入 token 数（缓存价与全价的分界就靠它）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u32>,
+    /// 写入缓存的输入 token 数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u32>,
+    /// 输入里的音频 token 数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_tokens: Option<u32>,
+    /// 输入里的图片 token 数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_tokens: Option<u32>,
+    /// 输入里的文本 token 数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_tokens: Option<u32>,
+}
+
+impl PromptTokensDetails {
+    fn merge(&mut self, rhs: Self) {
+        fn add(a: &mut Option<u32>, b: Option<u32>) {
+            if let Some(b) = b {
+                *a = Some(a.unwrap_or(0) + b);
+            }
+        }
+        add(&mut self.cached_tokens, rhs.cached_tokens);
+        add(&mut self.cache_write_tokens, rhs.cache_write_tokens);
+        add(&mut self.audio_tokens, rhs.audio_tokens);
+        add(&mut self.image_tokens, rhs.image_tokens);
+        add(&mut self.text_tokens, rhs.text_tokens);
+    }
+}
+
+/// 输出侧的 token 明细（OpenAI `completion_tokens_details`）。
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompletionTokensDetails {
+    /// 思考（reasoning）token 数；它已计入 `completion_tokens`，别再重复累加。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u32>,
+    /// 输出里的音频 token 数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_tokens: Option<u32>,
+    /// Predicted Outputs 命中预测的 token 数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_prediction_tokens: Option<u32>,
+    /// Predicted Outputs 未命中预测的 token 数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_prediction_tokens: Option<u32>,
+    /// 输出里的文本 token 数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_tokens: Option<u32>,
+}
+
+impl CompletionTokensDetails {
+    fn merge(&mut self, rhs: Self) {
+        fn add(a: &mut Option<u32>, b: Option<u32>) {
+            if let Some(b) = b {
+                *a = Some(a.unwrap_or(0) + b);
+            }
+        }
+        add(&mut self.reasoning_tokens, rhs.reasoning_tokens);
+        add(&mut self.audio_tokens, rhs.audio_tokens);
+        add(
+            &mut self.accepted_prediction_tokens,
+            rhs.accepted_prediction_tokens,
+        );
+        add(
+            &mut self.rejected_prediction_tokens,
+            rhs.rejected_prediction_tokens,
+        );
+        add(&mut self.text_tokens, rhs.text_tokens);
+    }
+}
+
 /// token 消耗。
+///
+/// 三个计数是骨感事实（每个端点都有），两个明细按 OpenAI 的
+/// `prompt_tokens_details` / `completion_tokens_details` 对齐；端点不返回就整段省略。
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Usage {
     /// 输入 token 数。
@@ -109,6 +195,27 @@ pub struct Usage {
     /// 总 token 数。
     #[serde(default)]
     pub total_tokens: u32,
+    /// 输入侧明细。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// 输出侧明细。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+impl Usage {
+    /// 命中缓存的输入 token 数；端点没报明细时为 `None`（调用方据此退回全价，而不是猜 0）。
+    #[must_use]
+    pub fn cached_tokens(&self) -> Option<u32> {
+        self.prompt_tokens_details.and_then(|d| d.cached_tokens)
+    }
+
+    /// 思考 token 数；端点没报明细时为 `None`。
+    #[must_use]
+    pub fn reasoning_tokens(&self) -> Option<u32> {
+        self.completion_tokens_details
+            .and_then(|d| d.reasoning_tokens)
+    }
 }
 
 impl AddAssign for Usage {
@@ -116,6 +223,16 @@ impl AddAssign for Usage {
         self.prompt_tokens += rhs.prompt_tokens;
         self.completion_tokens += rhs.completion_tokens;
         self.total_tokens += rhs.total_tokens;
+        if let Some(rhs) = rhs.prompt_tokens_details {
+            self.prompt_tokens_details
+                .get_or_insert_with(PromptTokensDetails::default)
+                .merge(rhs);
+        }
+        if let Some(rhs) = rhs.completion_tokens_details {
+            self.completion_tokens_details
+                .get_or_insert_with(CompletionTokensDetails::default)
+                .merge(rhs);
+        }
     }
 }
 
@@ -130,6 +247,9 @@ pub struct Message {
     /// 模型输出的思考内容，独立于 `content`；是否回传由 `.echo_reasoning` 控制。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<Arc<str>>,
+    /// 拒答文本（OpenAI assistant 消息的 `refusal`）；与 `content` 分列，不混成一段正文。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<Arc<str>>,
     /// 本条 assistant 消息发起的工具调用。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
@@ -145,6 +265,7 @@ impl Message {
             role: Role::System,
             content: vec![Part::Text { text: text.into() }],
             reasoning: None,
+            refusal: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
@@ -156,6 +277,7 @@ impl Message {
             role: Role::User,
             content: vec![Part::Text { text: text.into() }],
             reasoning: None,
+            refusal: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
@@ -170,6 +292,7 @@ impl Message {
             role: Role::Assistant,
             content: vec![Part::Text { text: text.into() }],
             reasoning: None,
+            refusal: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
@@ -181,6 +304,7 @@ impl Message {
             role: Role::Tool,
             content: vec![Part::Text { text: text.into() }],
             reasoning: None,
+            refusal: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_string()),
         }
@@ -195,6 +319,7 @@ impl Message {
             role: Role::User,
             content: parts,
             reasoning: None,
+            refusal: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
@@ -228,9 +353,12 @@ mod tests {
                 Part::Image {
                     mime: "image/png".into(),
                     data: "QUJD".into(),
+
+                    detail: None,
                 },
             ],
             reasoning: None,
+            refusal: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
         };
@@ -249,6 +377,7 @@ mod tests {
         let original = Part::Image {
             mime: "image/png".into(),
             data: "QUJD".into(),
+            detail: None,
         };
         let cloned = original.clone();
         match (&original, &cloned) {

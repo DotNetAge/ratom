@@ -25,6 +25,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             match event {
                 Event::ThinkingDelta(d) => println!("{n:02} thinking_delta {d:?}"),
                 Event::ContentDelta(d) => println!("{n:02} content_delta {d:?}"),
+                Event::RefusalDelta(d) => println!("{n:02} refusal_delta {d:?}"),
+                Event::ToolOutputDelta {
+                    name,
+                    call_id,
+                    delta,
+                } => println!("{n:02} tool_output_delta name={name} call_id={call_id} delta={delta:?}"),
                 Event::ToolUseDelta(d) => println!("{n:02} tool_use_delta {d:?}"),
                 Event::ThinkingDone => println!("{n:02} thinking_done"),
                 Event::Delegated(d) => println!("{n:02} delegated {d:?}"),

@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ratom::{
-    Agent, Bash, Event, ModelParams, Outcome, RESERVED_WIRE_KEYS, TOOL_RESULT_MAX_CHARS,
-    TRUNCATE_MARKER, TRUNCATE_MARKER_EN, truncate_middle,
+    Agent, Bash, Event, ModelParams, Outcome, RESERVED_WIRE_KEYS, ReasoningEffort,
+    TOOL_RESULT_MAX_CHARS, TRUNCATE_MARKER, TRUNCATE_MARKER_EN, truncate_middle,
 };
 use serde_json::Value;
 
@@ -68,6 +68,9 @@ async fn main() -> ExitCode {
     let thinking_on = thinking_from_env(std::env::var("RATOM_THINKING").ok().as_deref());
     // RATOM_MAX_TOKENS：正整数才生效；空、0、负数、小数、溢出等非法值视为未设置。
     let max_tokens = max_tokens_from_env(std::env::var("RATOM_MAX_TOKENS").ok().as_deref());
+    // RATOM_REASONING_EFFORT：none/minimal/low/medium/high/xhigh/max 才生效；其它取值视为未设置。
+    let reasoning_effort =
+        reasoning_effort_from_env(std::env::var("RATOM_REASONING_EFFORT").ok().as_deref());
     // RATOM_EXTRA_JSON：端点专有顶层键透传；非法 JSON / 非对象 / 空对象 / 保留键一律 exit 1。
     let extra = match extra_json_from_env(std::env::var("RATOM_EXTRA_JSON").ok().as_deref()) {
         Ok(extra) => extra,
@@ -81,6 +84,7 @@ async fn main() -> ExitCode {
     if let Some(max_tokens) = max_tokens {
         params.max_tokens = Some(max_tokens);
     }
+    params.reasoning_effort = reasoning_effort;
     params.extra = extra;
 
     println!("{}{question}", pick(zh, "问题: ", "Question: "));
@@ -299,6 +303,23 @@ fn max_tokens_from_env(raw: Option<&str>) -> Option<u32> {
     raw.parse::<u32>().ok().filter(|n| *n > 0)
 }
 
+/// `RATOM_REASONING_EFFORT` 解析：映射 [`ReasoningEffort`] 的线值；未设置、空串或无法识别返回 `None`。
+///
+/// 该键是 OpenAI 标准顶层参数，已由 `ModelParams::reasoning_effort` 类型化占用，
+/// 因此不能再经 `RATOM_EXTRA_JSON` 透传（会被保留键校验拒绝）。
+fn reasoning_effort_from_env(raw: Option<&str>) -> Option<ReasoningEffort> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(ReasoningEffort::None),
+        "minimal" => Some(ReasoningEffort::Minimal),
+        "low" => Some(ReasoningEffort::Low),
+        "medium" => Some(ReasoningEffort::Medium),
+        "high" => Some(ReasoningEffort::High),
+        "xhigh" | "x-high" => Some(ReasoningEffort::XHigh),
+        "max" => Some(ReasoningEffort::Max),
+        _ => None,
+    }
+}
+
 /// `RATOM_EXTRA_JSON` 配置错误的中英双语原因（CLI 层文案，不套用 `LlmError` 的协议错误前缀）。
 #[derive(Debug)]
 struct ExtraJsonError {
@@ -367,20 +388,21 @@ fn extra_json_from_env(raw: Option<&str>) -> Result<BTreeMap<String, Value>, Ext
 /// `RATOM_EXTRA_JSON` 配置错误的中英双语终端提示：两种语言都打印，`zh` 只决定先后顺序。
 fn extra_json_error_text(zh: bool, err: &ExtraJsonError) -> String {
     let guide_zh = "RATOM_EXTRA_JSON 必须是一个非空 JSON 对象，键是端点专有顶层参数\
-（如 Ollama /v1 的 reasoning_effort，原生 /api/chat 的 think、keep_alive、options），值为任意 JSON；\n\
-model/messages/tools/temperature/stream/stream_options/enable_thinking 及七个采样参数键是保留键，\
-不能经此覆盖或重复。\n\
+（如原生 /api/chat 的 think、keep_alive、options），值为任意 JSON；\n\
+model/messages/tools/temperature/stream/stream_options/enable_thinking、七个采样参数键\
+及 reasoning_effort/max_completion_tokens/service_tier 等标准顶层键是保留键，不能经此覆盖或重复。\n\
 在本机 Ollama 0.40.25 的 OpenAI 兼容 /v1/chat/completions 上关闭思考（已验）：\n\
-  RATOM_EXTRA_JSON='{\"reasoning_effort\":\"none\"}'\n\
+  RATOM_REASONING_EFFORT=none\n\
 注意：RATOM_THINKING=0 只是省略 enable_thinking；Ollama 原生 /api/chat 的 think:false 在 \
 /v1/chat/completions 上不被识别（实测 reasoning 仍非空），不要把它当作 /v1 的关思考开关。";
     let guide_en = "RATOM_EXTRA_JSON must be a non-empty JSON object whose keys are endpoint-specific \
-top-level parameters (e.g. Ollama /v1 reasoning_effort, or native /api/chat think, keep_alive, options) \
+top-level parameters (e.g. native /api/chat think, keep_alive, options) \
 and whose values are arbitrary JSON;\n\
-model/messages/tools/temperature/stream/stream_options/enable_thinking and the seven sampling keys are \
-reserved and cannot be overridden or duplicated here.\n\
+model/messages/tools/temperature/stream/stream_options/enable_thinking, the seven sampling keys, and \
+standard top-level keys such as reasoning_effort/max_completion_tokens/service_tier are reserved and \
+cannot be overridden or duplicated here.\n\
 To disable thinking on Ollama 0.40.25's OpenAI-compatible /v1/chat/completions (verified):\n\
-  RATOM_EXTRA_JSON='{\"reasoning_effort\":\"none\"}'\n\
+  RATOM_REASONING_EFFORT=none\n\
 Note: RATOM_THINKING=0 only omits enable_thinking; the native /api/chat think:false key is NOT recognized \
 by /v1/chat/completions (reasoning stayed non-empty in testing), so do not use it as the /v1 switch.";
 
@@ -711,6 +733,29 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_env_maps_wire_values() {
+        assert!(matches!(
+            reasoning_effort_from_env(Some("none")),
+            Some(ReasoningEffort::None)
+        ));
+        assert!(matches!(
+            reasoning_effort_from_env(Some(" High ")),
+            Some(ReasoningEffort::High)
+        ));
+        assert!(matches!(
+            reasoning_effort_from_env(Some("xhigh")),
+            Some(ReasoningEffort::XHigh)
+        ));
+        assert!(matches!(
+            reasoning_effort_from_env(Some("max")),
+            Some(ReasoningEffort::Max)
+        ));
+        assert_eq!(reasoning_effort_from_env(None), None);
+        assert_eq!(reasoning_effort_from_env(Some("")), None);
+        assert_eq!(reasoning_effort_from_env(Some("turbo")), None);
+    }
+
+    #[test]
     fn max_tokens_env_accepts_only_positive_integers() {
         assert_eq!(max_tokens_from_env(Some("32")), Some(32));
         assert_eq!(max_tokens_from_env(Some(" 1024 ")), Some(1024));
@@ -771,6 +816,7 @@ mod tests {
             r#"{"model":"x"}"#,
             r#"{"enable_thinking":false}"#,
             r#"{"max_tokens":32}"#,
+            r#"{"reasoning_effort":"low"}"#,
             r#"{"stop":["\n"]}"#,
         ] {
             let err = extra_json_from_env(Some(raw)).unwrap_err();
@@ -783,7 +829,7 @@ mod tests {
         }
         // 厂商/端点专有键不在黑名单，允许（是否被端点识别由端点决定）。
         assert!(extra_json_from_env(Some(r#"{"think":false}"#)).is_ok());
-        assert!(extra_json_from_env(Some(r#"{"reasoning_effort":"none"}"#)).is_ok());
+        assert!(extra_json_from_env(Some(r#"{"keep_alive":"5m"}"#)).is_ok());
     }
 
     #[test]

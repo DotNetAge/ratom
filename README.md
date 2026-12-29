@@ -41,6 +41,8 @@ Answer: `grep -rn TODO src/` finds 12 hits, mostly in agent.rs and llm/openai.rs
 10. Agent First: three skill packs — using the library, writing tools, writing hooks — ship with the repository, in Chinese and English.
 11. Conversations persist on their own: `Session` drives the run, keeps only successful turns, and ships with in-memory and JSONL file implementations.
 12. Work can be handed off: a tool may raise a delegate slip that the host schedules and settles, without the kernel running a second agent.
+13. Live tool output: a running tool can push `ToolOutputDelta` events so the user watches a long command progress, while the model still receives one complete result.
+14. OpenAI wire format, filled in: 19 typed request parameters (`tool_choice`, `response_format`, `reasoning_effort`, `service_tier`, …), `image_url.detail`, refusal kept separate from content, and token usage broken down into cached / cache-write / reasoning / audio / image parts.
 
 ## Safety
 
@@ -55,7 +57,7 @@ These hold in the kernel and the tool layer, not by the model's good behaviour:
 
 ```toml
 [dependencies]
-ratom = "0.2.2"
+ratom = "0.3.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # only for your own main
 ```
 
@@ -234,7 +236,7 @@ Every release ships `ratom-<version>-<target>.tar.gz` and `.deb` for `aarch64` a
 
 ## Status
 
-Version `0.2.2`, published on [crates.io](https://crates.io/crates/ratom) with API docs at [docs.rs](https://docs.rs/ratom). The API is still changing; breaking changes ship as `feat!` commits.
+Version `0.3.0`, published on [crates.io](https://crates.io/crates/ratom) with API docs at [docs.rs](https://docs.rs/ratom). The API is still changing; breaking changes ship as `feat!` commits.
 
 Contributions are welcome. For anything beyond a small fix, open an issue first.
 

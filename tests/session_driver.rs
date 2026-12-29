@@ -338,6 +338,7 @@ async fn pressure_stops_the_run_and_reports_context_pressure() {
                 prompt_tokens: 900,
                 completion_tokens: 10,
                 total_tokens: 910,
+                ..Usage::default()
             }),
         ),
         content("不该跑到这里", None),
@@ -369,6 +370,7 @@ async fn policy_decline_keeps_cursor_where_it_was() {
                 prompt_tokens: 900,
                 completion_tokens: 10,
                 total_tokens: 910,
+                ..Usage::default()
             }),
         ),
         content("答完", None),
