@@ -39,10 +39,11 @@ Answer: `grep -rn TODO src/` finds 12 hits, mostly in agent.rs and llm/openai.rs
 8. Ships with a CLI, ready to use out of the box.
 9. Community-ready by default: discovers skills from `.agents/skills` → `~/.agents/skills` and reads MCP server manifests from `.agents/mcp.json` → `~/.agents/mcp.json`, with every discovery step replaceable by the host.
 10. Agent First: three skill packs — using the library, writing tools, writing hooks — ship with the repository, in Chinese and English.
-11. Conversations persist on their own: `Session` drives the run, keeps only successful turns, and ships with in-memory and JSONL file implementations.
+11. Conversations persist on their own: `Session` drives the run, keeps only successful turns, and ships with in-memory and JSONL file implementations. The file one takes an exclusive writer seat (`flock`), so two processes never append to the same log; `open_snapshot` gives a read-only view for exports and diffs.
 12. Work can be handed off: a tool may raise a delegate slip that the host schedules and settles, without the kernel running a second agent.
 13. Live tool output: a running tool can push `ToolOutputDelta` events so the user watches a long command progress, while the model still receives one complete result.
-14. OpenAI wire format, filled in: 19 typed request parameters (`tool_choice`, `response_format`, `reasoning_effort`, `service_tier`, …), `image_url.detail`, refusal kept separate from content, and token usage broken down into cached / cache-write / reasoning / audio / image parts.
+14. Transient failures are absorbed in the kernel: `Retry-After` first, otherwise exponential backoff, the wait is interruptible by `cancel`, and every wait emits `LlmRetry` so a UI can say "rate-limited, retrying".
+15. OpenAI wire format, filled in: 19 typed request parameters (`tool_choice`, `response_format`, `reasoning_effort`, `service_tier`, …), `image_url.detail`, refusal kept separate from content, and token usage broken down into cached / cache-write / reasoning / audio / image parts. What is deliberately left out, and why, is listed field by field in [docs/OPENAI-COMPLIANCE.md](docs/OPENAI-COMPLIANCE.md).
 
 ## Safety
 

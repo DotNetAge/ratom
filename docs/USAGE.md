@@ -105,7 +105,7 @@ pub enum ExternalRequest {
 | `MaxIterations` | 达到 `.max_iterations(...)` 仍无最终答案 |
 | `Cancelled` | 运行被取消 |
 | `HookFailed(String)` | 钩子返回 `HookResult::Fail` |
-| `Llm(LlmError)` | 模型调用失败；`LlmError` 四态：`Http{status, body}` / `Transport` / `Protocol` / `Timeout` |
+| `Llm(LlmError)` | 模型调用失败；`LlmError` 四态：`Http{status, body, retry_after}` / `Transport` / `Protocol` / `Timeout` |
 | `Config(String)` | 配置或输入错误（如读图失败） |
 | `State(String)` | 控制平面状态错误（ID 冲突、终态复用等） |
 
@@ -311,6 +311,7 @@ let agent = Toolkit::new(".")
 | `ToolExecStart { name, call_id, args }` | 工具开始执行 |
 | `ToolOutputDelta { name, call_id, delta }` | 工具执行中的输出增量（只在订阅了事件时发） |
 | `ToolExecEnd { name, call_id, duration, success, result, error }` | 工具执行完成（问人路径不发） |
+| `LlmRetry { attempt, delay_ms, error }` | 模型请求失败、正在退避重发（第几次 / 还要等多久 / 为什么） |
 | `MessageAppended(Arc<Message>)` | 本次事务内新产生一条消息 |
 | `NeedsInput(ExternalInputRequest)` | 工具要求人回答 |
 | `Delegated(DelegateRequest)` | 工具上交委派单据 |
@@ -319,6 +320,18 @@ let agent = Toolkit::new(".")
 | `Complete(Arc<[Message]>)` | 所有终止路径各一次，带完整上下文 |
 
 序列化形态 `{"type": "...", "data": ...}`，`type` 是变体名的 snake_case。
+
+**限流和抖动由内核退避后重发，退避期间发 `LlmRetry`。** 429 / 5xx / 传输中断这类瞬时错误最多重发 2 次：服务端给了 `Retry-After` 就照它等（夹 60 秒），否则 `250ms × 2^(n-1)`、夹 8 秒。等待可被 `Cancel` 打断（立刻返回 `Error::Cancelled`），每次进入等待发一条 `LlmRetry`——界面要据此显示「正在重试（1/2），还要 2 秒」，否则用户看到的就是干等：
+
+```rust
+.on_event(|ev| {
+    if let Event::LlmRetry { attempt, delay_ms, error } = ev {
+        eprintln!("重试 {attempt}/2，等 {delay_ms}ms：{error}");
+    }
+})
+```
+
+想换退避曲线就包一层 `Llm` 装饰器，内核不知道也不需要知道。
 
 **工具输出增量是给人看的，不是给模型看的。** 工具用 `cx.write("...")` 推增量，内核攒够 256 字符发一片、总量封顶 200000 字符；回给模型的正文永远只有收尾那一整段 `ToolResult.text`，增量不进 `role=tool` 消息、不落盘。没订阅事件时内核不建通道，`cx.output()` 返回 `None`，工具侧写入是空操作——所以工具实现里可以放心写 `cx.write(...)`：
 
@@ -364,6 +377,17 @@ let out = session.run(Agent::ask("那 tests 呢")).await?;   // 接着上一轮
 
 - `MemorySession`：进程内，跑完即弃；`run()` 的默认载体。
 - 要落盘用 `FileSession`（库内，native）：`FileSessionStore::default()` 落在 `<cwd>/.agents/sessions`，每个会话一个 JSONL 加一个 `usage.jsonl` 旁路，图片字节落在同级的 `images/`（按内容哈希去重、跨会话共享、不随会话删除清理）；`base` / `fork` / 回收 / 用量旁路 / 委派兑现的可执行契约见 [../tests/file_session.rs](../tests/file_session.rs)，`../examples/session.rs` 是最短用法。
+- **写者席位是进程级的。** `FileSession::open_at(path)` 在 `<id>.lock` 上取 `flock` 才算打开成功；别的进程已经开着同一会话就报 `Error::State`，而不是让两个写者互相覆盖。只想读（界面预览、分叉取样、写者正在跑）用 `FileSession::open_snapshot(path)`：不加锁、不改盘，`append` / `rewind` / `set_title` / `truncate_files` 一律报「只读视图不能写会话」。同一进程内可以同时挂着写者和若干快照，跨进程才是被拦的那一侧：
+
+```rust
+use ratom::{FileSession, FileSessionStore, Message, Session};
+
+let mut writer = FileSessionStore::default().open("20261229-abc12345")?;   // 拿席位
+let mut view = FileSession::open_snapshot(writer.path().to_path_buf())?;   // 只读旁观
+assert_eq!(view.load()?.len(), Session::load(&mut writer)?.len());
+assert!(Session::append(&mut view, &Message::user("写不进去")).is_err());
+```
+
 - `session.status()` 给界面看会话此刻在哪：`Idle` / `Running` / `Stopped(StopReason)` / `Cancelled` / `Failed(原因)`。运行期事实，不落盘，重开一律 `Idle`。
 - `session.title()` / `session.set_title(Some("重构方案".into()))?` 是界面标识：内存会话只是一个字段，`FileSession` 写 `<id>.title` 旁路；列表页用 `FileSessionStore::catalog()` 一次取全 `id` 与名字，不用开会话。`None` 或空白即清除；标题永不进上下文，回收与压缩也不动它。
 - 宿主也可自己实现 `Session`（远程、加密、共享存储），内核不知道差别。

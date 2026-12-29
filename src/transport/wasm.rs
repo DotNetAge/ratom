@@ -91,6 +91,13 @@ impl Transport for WasmTransport {
             // 与 native 差一处：这里仍先取完整 `text()` 再截 4096 字符。
             // 浏览器自己会限制响应体规模，且 wasm 端拿不到字节流式读取的廉价路径；
             // native 侧已改为边读边丢（见 `read_error_body`）。
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .ok()
+                .flatten()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(std::time::Duration::from_secs);
             let text = SendFuture::new(JsFuture::from(resp.text().map_err(js_err)?))
                 .await
                 .map_err(js_err)?;
@@ -100,7 +107,11 @@ impl Transport for WasmTransport {
                 .chars()
                 .take(4096)
                 .collect();
-            return Err(LlmError::Http { status, body });
+            return Err(LlmError::Http {
+                status,
+                body,
+                retry_after,
+            });
         }
 
         let reader: ReadableStreamDefaultReader = resp

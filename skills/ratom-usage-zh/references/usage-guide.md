@@ -308,27 +308,34 @@ let agent = Toolkit::new(".")
 |---|---|
 | `ThinkingDelta(String)` | 思考增量（流式） |
 | `ContentDelta(String)` | 回答文本增量（流式） |
+| `RefusalDelta(String)` | 拒答增量（流式，不并入 `ContentDelta`） |
 | `ToolUseDelta(ToolCallDelta)` | 工具调用参数增量 |
 | `ThinkingDone` | 思考阶段结束 |
 | `TokenUsage { iteration, usage, duration }` | 每次 LLM 调用后 |
 | `LoopEnd { iteration }` | 一轮 Think-Act 结束 |
 | `ToolExecStart { name, call_id, args }` | 工具开始执行 |
+| `ToolOutputDelta { name, call_id, delta }` | 工具执行中的输出增量（只在订阅了事件时发） |
 | `ToolExecEnd { name, call_id, duration, success, result, error }` | 工具执行完成（问人路径不发） |
+| `LlmRetry { attempt, delay_ms, error }` | 模型请求失败、正在退避重发 |
 | `MessageAppended(Arc<Message>)` | 本次事务内新产生一条消息 |
 | `NeedsInput(ExternalInputRequest)` | 工具要求人回答 |
+| `Delegated(DelegateRequest)` | 工具上交委派单据 |
 | `FinalAnswer(String)` | 最终答案文本 |
 | `Stop(StopReason)` | 每轮一次，终局再发一次 |
 | `Complete(Arc<[Message]>)` | 所有终止路径各一次，带完整上下文 |
 
 序列化形态 `{"type": "...", "data": ...}`，`type` 是变体名的 snake_case。
 
+**瞬时错误由内核退避后重发，退避期间发 `LlmRetry`。** 429 / 5xx / 传输中断最多重发 2 次：有 `Retry-After` 就照它等（夹 60 秒），否则 `250ms × 2^(n-1)`、夹 8 秒；等待可被 `Cancel` 打断。界面据 `LlmRetry { attempt, delay_ms }` 显示「正在重试」，不要干等。
+
 事件顺序基线：
 
 | 路径 | 顺序 |
 |---|---|
-| 正常轮 | `ThinkingDelta*` → `ThinkingDone` → `ContentDelta*` → `TokenUsage` → `LoopEnd` →（有工具时）`ToolExecStart` / `ToolExecEnd` → 下一轮 |
+| 正常轮 | `ThinkingDelta*` → `ThinkingDone` → `ContentDelta*` / `RefusalDelta*` → `TokenUsage` → `LoopEnd` →（有工具时）`ToolExecStart` → `ToolOutputDelta*` → `ToolExecEnd` → 下一轮 |
 | 最终轮 | … → `FinalAnswer` → `Stop(Finished)` → `Complete` |
 | 问人 | … → `NeedsInput` → `Stop(NeedsInput)` → `Complete`（无 `ToolExecEnd`） |
+| 委派 | … → `Delegated` → `Stop(Delegated)` → `Complete`（无 `ToolExecEnd`） |
 | 错误 / 中止 | … → `Stop(Error \| HookAbort \| MaxIterations)` → `Complete` |
 
 `MessageAppended` 是通知，不是提交：**不要在 `on_event` 里持久化**，逐条落盘等于逐条提交，失败轮会留下脏数据。要存，用 `Session`。
@@ -350,6 +357,7 @@ let out = session.run(Agent::ask("那 tests 呢")).await?;   // 接着上一轮
 - `MemorySession`：进程内，跑完即弃；`run()` 的默认载体。
 - `FileSession`（native only）随库出厂：`FileSessionStore::default()` 把档案放在 `<cwd>/.agents/sessions`，每会话一个 JSONL 加一个 `usage.jsonl` 旁路；`base`、`fork`、回收、用量旁路与委派兑现的可执行契约在 `tests/file_session.rs`，最短用法见第十九节 19.2。
 - `session.title()` / `session.set_title(Some("重构方案".into()))?` 是界面上的名字；`FileSession` 存进 `<id>.title` 旁路，`FileSessionStore::catalog()` 不开任何正文就能列 id + 名字。`None` 或空白即清除，永不进请求。
+- **写者席位是进程级的**：`FileSession::open_at(path)` 在 `<id>.lock` 上取 `flock` 才算打开成功，别的进程已经开着同一会话就报 `Error::State`；只想读用 `FileSession::open_snapshot(path)`（不加锁、不改盘，写操作一律报错）。同进程可同时挂写者与若干快照，跨进程才是被拦的那一侧。
 - `session.status()` 回答「这条会话现在怎么样」：`Idle` / `Running` / `Stopped(StopReason)` / `Cancelled` / `Failed(原因)`。它是运行期事实，不落盘——重开一律 `Idle`。
 - 三件容易混的操作：
 

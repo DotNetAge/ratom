@@ -135,11 +135,11 @@ impl Llm for FixedLlm {
 
 ### 6. 事件
 
-`.on_event(f)` 只保留一个回调，重复调用会覆盖；回调同步执行，不要阻塞。16 种事件：
+`.on_event(f)` 只保留一个回调，重复调用会覆盖；回调同步执行，不要阻塞。17 种事件：
 
-`thinking_delta`、`content_delta`、`refusal_delta`、`tool_use_delta`、`thinking_done`、`token_usage`、`loop_end`、`tool_exec_start`、`tool_output_delta`、`tool_exec_end`、`message_appended`、`needs_input`、`delegated`、`final_answer`、`stop`、`complete`。
+`thinking_delta`、`content_delta`、`refusal_delta`、`tool_use_delta`、`thinking_done`、`token_usage`、`loop_end`、`tool_exec_start`、`tool_output_delta`、`tool_exec_end`、`llm_retry`、`message_appended`、`needs_input`、`delegated`、`final_answer`、`stop`、`complete`。
 
-两个新事件（0.3.0）：`refusal_delta` 是模型拒答的增量，**别当正文渲染**（拒答不是回答）；`tool_output_delta {name, call_id, delta}` 是工具执行中的输出增量，只在订阅事件时才有，`delta` 拼起来就是实时日志，但**不进模型上下文、不落盘**——回给模型的仍是 `tool_exec_end.result` 那一整段。`bash` 已接上 stdout/stderr 推流（stderr 带 `[stderr] ` 前缀）。事件只做本次事务的动态流：起始历史不广播，没有全量快照事件。
+0.3.0 起的三个新事件：`refusal_delta` 是模型拒答的增量，**别当正文渲染**（拒答不是回答）；`tool_output_delta {name, call_id, delta}` 是工具执行中的输出增量，只在订阅事件时才有，`delta` 拼起来就是实时日志，但**不进模型上下文、不落盘**——回给模型的仍是 `tool_exec_end.result` 那一整段；`llm_retry {attempt, delay_ms, error}` 是模型请求失败后**内核正在退避**，界面要显示「正在重试（attempt/2），还要 delay_ms」，否则用户看到的就是干等几十秒。`bash` 已接上 stdout/stderr 推流（stderr 带 `[stderr] ` 前缀）。事件只做本次事务的动态流：起始历史不广播，没有全量快照事件。
 
 正常轮次顺序：流式增量 → `thinking_done` → `token_usage` → `message_appended`（assistant）→ `stop(tool_loop)` → 每个工具 `tool_exec_start`/`tool_exec_end`/`message_appended` → `loop_end`。连续只读工具可并发执行，但上述事件仍按原始调用顺序发出；工具返回图片时在最后一条 `message_appended(tool)` 之后追加一条 user 图片消息的 `message_appended`。最终轮：流式增量 → `thinking_done` → `token_usage` → `message_appended`（assistant）→ `final_answer` → `complete` → `stop(finished)`。
 

@@ -99,12 +99,23 @@ pub enum Event {
         /// 失败原因；成功时为 `None`。
         error: Option<String>,
     },
+    /// 一次模型请求失败，内核正在退避，稍后重发。data：第几次、等多久、为什么。
+    ///
+    /// 没有这条事件，界面上就是「卡了 40 秒什么也没发生」——限流时最难查的一类现象。
+    LlmRetry {
+        /// 第几次重发（从 1 起）。
+        attempt: usize,
+        /// 还要等多久（毫秒）。
+        delay_ms: u64,
+        /// 触发重发的错误（一句话）。
+        error: String,
+    },
     /// 单条消息在**本次事务内**新产生。data：该 `Message`（共享同一份载荷）。
     ///
     /// 起始历史不广播——历史由 `Session` 提供，事件不是它的第二份副本。
     /// **不得**据它做持久化：逐条落盘等于逐条提交，失败轮会留下脏数据。
     MessageAppended(Arc<Message>),
-    /// 工具要求人给一个输入。data：`ExternalInputRequest`。
+    /// 工具要人给一个输入。data：`ExternalInputRequest`。
     NeedsInput(ExternalInputRequest),
     /// 工具上交委派请求。data：`DelegateRequest`。
     Delegated(DelegateRequest),

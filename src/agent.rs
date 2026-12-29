@@ -1199,9 +1199,16 @@ fn retry_class(err: &LlmError) -> RetryClass {
     }
 }
 
-/// 跑一轮：`Transient` 失败原样重发至多 [`MAX_LLM_RETRIES`] 次。
+/// 跑一轮：`Transient` 失败等一会儿再重发，至多 [`MAX_LLM_RETRIES`] 次。
 ///
-/// 重发是立即执行，不在内核里等：退避是宿主的 `Llm` 装饰器的事，内核不睡眠。
+/// 退避就在内核里做，理由有三：
+/// 1. **只有内核看得见 `Retry-After`**——它是 HTTP 响应头，被 `LlmError::Http` 收着；
+///    宿主的 `Llm` 装饰器只拿到一个错误值，要么重新解析要么猜。
+/// 2. 等待必须**能被取消打断**，这件事只有握着 `Cancel` 的这层做得到。
+/// 3. 限流时「立即重发」比不重发更糟：三次连打只会把冷却期拖长。
+///
+/// 时长：服务端给了 `Retry-After` 就照它（夹在 60 秒内，别被一个离谱的头挂死）；
+/// 没给就 `250ms × 2^(n-1)`，封顶 [`BACKOFF_CAP`]。
 async fn round(
     cfg: &RunCfg,
     cx: &RunCx,
@@ -1219,13 +1226,42 @@ async fn round(
                     return Err(Error::Llm(e));
                 }
                 attempt += 1;
-                if cx.is_cancelled() {
-                    return Err(Error::Cancelled);
+                let delay = backoff_delay(attempt, &e);
+                emit(
+                    &cfg.on_event,
+                    Event::LlmRetry {
+                        attempt,
+                        delay_ms: delay.as_millis() as u64,
+                        error: e.to_string(),
+                    },
+                );
+                tokio::select! {
+                    _ = cx.cancelled() => return Err(Error::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
                 }
             }
             Err(other) => return Err(other),
         }
     }
+}
+
+/// 退避基数：第一次重发前等这么久，之后翻倍。
+const BACKOFF_BASE: std::time::Duration = std::time::Duration::from_millis(250);
+/// 退避上限（无 `Retry-After` 时）。
+const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(8);
+/// 服务端 `Retry-After` 的采纳上限：再长也不等，宁可把错误交上去。
+const RETRY_AFTER_CAP: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn backoff_delay(attempt: usize, err: &LlmError) -> std::time::Duration {
+    if let LlmError::Http {
+        retry_after: Some(after),
+        ..
+    } = err
+    {
+        return (*after).min(RETRY_AFTER_CAP);
+    }
+    let factor = 1u32 << (attempt.saturating_sub(1).min(5));
+    (BACKOFF_BASE * factor).min(BACKOFF_CAP)
 }
 
 async fn round_once(
@@ -1775,6 +1811,7 @@ mod tests {
             Event::ToolExecStart { .. } => "tool_exec_start",
             Event::ToolOutputDelta { .. } => "tool_output_delta",
             Event::ToolExecEnd { .. } => "tool_exec_end",
+            Event::LlmRetry { .. } => "llm_retry",
             Event::MessageAppended(_) => "message_appended",
             Event::NeedsInput(_) => "needs_input",
             Event::Delegated(_) => "delegated",
@@ -3484,8 +3521,18 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err.error(), Error::Llm(LlmError::Protocol(msg)) if msg == "流内错误"));
         let events = events.lock().unwrap();
-        assert_eq!(ev_kinds(&events), vec!["complete", "stop"]);
-        assert!(matches!(events[1], Event::Stop(StopReason::Error)));
+        // 两次退避各发一条 `llm_retry`：界面上不能是「卡了几十秒什么也没发生」。
+        assert_eq!(
+            ev_kinds(&events),
+            vec!["llm_retry", "llm_retry", "complete", "stop"]
+        );
+        match (&events[0], &events[1]) {
+            (Event::LlmRetry { attempt: a1, .. }, Event::LlmRetry { attempt: a2, .. }) => {
+                assert_eq!((*a1, *a2), (1, 2));
+            }
+            other => panic!("期待两条 llm_retry，实际 {other:?}"),
+        }
+        assert!(matches!(events[3], Event::Stop(StopReason::Error)));
     }
 
     #[tokio::test]

@@ -120,6 +120,9 @@ pub enum LlmError {
         status: u16,
         /// 响应体前 4 KiB（已按字符边界截断）。
         body: String,
+        /// 服务端在 `Retry-After` 里要求的等待时长（秒）。内核重发时照着等，
+        /// 不看这个头会越重试越糟。`None` = 服务端没说。
+        retry_after: Option<std::time::Duration>,
     },
     /// 网络或传输层错误。
     Transport(String),
@@ -132,7 +135,17 @@ pub enum LlmError {
 impl fmt::Display for LlmError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LlmError::Http { status, body } => write!(f, "模型服务返回错误 HTTP {status}: {body}"),
+            LlmError::Http {
+                status,
+                body,
+                retry_after,
+            } => {
+                write!(f, "模型服务返回错误 HTTP {status}: {body}")?;
+                if let Some(after) = retry_after {
+                    write!(f, "（服务端要求 {after:?} 后再试）")?;
+                }
+                Ok(())
+            }
             LlmError::Transport(msg) => write!(f, "模型请求传输失败: {msg}"),
             LlmError::Protocol(msg) => write!(f, "模型响应协议错误: {msg}"),
             LlmError::Timeout => write!(f, "模型请求超时"),

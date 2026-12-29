@@ -1,5 +1,7 @@
 # OpenAI Chat Completions 合规审计（ratom 0.3.0）
 
+> **2026-12-29 重查**（内核退避重发与 `Event::LlmRetry` 落地之后）：线格式面没有新增不合规项——退避只改「何时重发」，不改任何请求/响应字段。本轮补了两条此前表里没有的行：`tools[].function.strict`（不做，见下）与 `finish_reason` 的判定边界（不是线格式问题，是语义归属）。逐条依据仍是下面五个类型文件 + 本仓代码，未凭记忆。
+
 这份表回答一个问题：**ratom 的 `llm` 与 `message` 两面，对 OpenAI `chat.completions` 线格式还有哪些没对齐、哪些刻意不做。** 逐字段列出，不写「大概支持」。
 
 审计依据是一手类型定义，不是记忆或二手文档。以下字段名逐字取自 `openai-python` 仓库里由 OpenAPI spec 生成的类型文件（2026-12-29 抓取）：
@@ -27,7 +29,8 @@
 |---|---|---|
 | `model` | 已支持 | `ChatRequest.model` |
 | `messages` | 已支持 | `Vec<Message>` |
-| `tools` | 已支持 | `Vec<ToolSpec>`，空则不发送 |
+| `tools` | 已支持 | `Vec<ToolSpec>`，空则不发送；线形 `{type:"function",function:{name,description,parameters}}` |
+| `tools[].function.strict` | 不做 | Structured Outputs 的「参数一定合法 JSON」保证。内核的工具参数本来就按「可能坏」处理：`parse_args` 失败会作为工具错误回给模型并让它改（`agent.rs` 的 `invalid_tool_arguments_are_reported_without_calling_tool`）。真要 strict，得先给 `ToolSpec` 加字段、再假定所有端点都支持它——Ollama/vLLM 多数不认，开了反而 400。宿主确需可经 `extra` 之外的自家工具定义自己拼（内核不拦 `parameters` 里的 `additionalProperties:false` 写法） |
 | `tool_choice` | **本轮补齐** | `ToolChoice`：`auto`/`none`/`required`/`function{name}` |
 | `parallel_tool_calls` | **本轮补齐** | `Option<bool>` |
 | `temperature` | 已支持 | `ChatRequest.temperature` |
@@ -85,7 +88,7 @@
 | `delta.tool_calls[]` | 已支持 | 按 `index` 合并，`id`/`name` 覆盖，`arguments` 追加 |
 | `delta.role` | 已支持 | 忽略（角色由上下文决定） |
 | `delta.function_call` | 不做 | 官方弃用，用 `tool_calls` |
-| `finish_reason` | 已支持 | `stop`/`length`/`tool_calls`/`content_filter`/`function_call` 原样透传 |
+| `finish_reason` | 已支持 | `stop`/`length`/`tool_calls`/`content_filter`/`function_call` 原样透传；**判定权在 `AfterLlm` 钩子**（`AfterLlm.finish_reason`），内核不据它改流程——下一轮走不走只看有没有 `tool_calls`。`length`（被截断）与 `content_filter`（被拦）内核不会报警，钩子不处理就是静默；`length` 且参数被砍半时，工具侧会以「参数解析失败」回给模型让它重写，所以不会崩、但会多烧一轮 |
 | `finish_reason` 为空串 | 已支持 | 流未给 `finish_reason` 时按正常结束处理 |
 | `usage`（尾帧） | 已支持 | `stream_options.include_usage` 时出现，`Chunk::Done.usage` |
 | `id` / `created` / `model` / `object` | 已支持 | 解析但不透出（宿主若要，可从事件外自行读原始流） |

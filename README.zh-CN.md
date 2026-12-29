@@ -39,10 +39,11 @@ $ ratom "src/ 里哪些文件提到了 TODO？"
 8. 自带 CLI，开箱即用
 9. 默认兼容社区约定：按 `.agents/skills` → `~/.agents/skills` 发现技能，按 `.agents/mcp.json` → `~/.agents/mcp.json` 读取 MCP 清单，每一步都可由宿主覆盖
 10. Agent First：使用、工具开发、钩子开发三套技能随仓库提供，中英双语
-11. 对话自己会留下来：`Session` 驱动运行，只提交成功的轮次，库内自带内存与 JSONL 文件两种实现
+11. 对话自己会留下来：`Session` 驱动运行，只提交成功的轮次，库内自带内存与 JSONL 文件两种实现。文件实现在 `<id>.lock` 上抢写者席位（`flock`），两个进程不会同时往一条会话里追加；`open_snapshot` 给只读旁观（导出、跑 diff）用
 12. 活可以派出去：工具能上交一份委派单据，由宿主调度与兑现，内核不代跑第二个 Agent
 13. 工具输出看得见：执行中的工具可推送 `ToolOutputDelta` 事件，长命令的进度实时呈现，而模型收到的仍是完整的一段结果
-14. OpenAI 线格式补齐：19 个类型化请求参数（`tool_choice`、`response_format`、`reasoning_effort`、`service_tier` 等）、`image_url.detail`、拒答与正文分列、token 用量细到缓存命中/缓存写入/推理/音频/图片
+14. 瞬时故障自己扛：`Retry-After` 优先，否则指数退避，等待可被 `cancel` 立刻打断，每次退避发一条 `LlmRetry`，界面才说得清「被限流了，正在重试」
+15. OpenAI 线格式补齐：19 个类型化请求参数（`tool_choice`、`response_format`、`reasoning_effort`、`service_tier` 等）、`image_url.detail`、拒答与正文分列、token 用量细到缓存命中/缓存写入/推理/音频/图片
 
 ## 安全
 

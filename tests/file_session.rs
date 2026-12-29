@@ -763,6 +763,97 @@ async fn open_at_missing_file_writes_open_record_first() -> Result<(), Box<dyn E
     Ok(())
 }
 
+/// 跨进程：第二个进程拿不到同一会话的写者席位（`<id>.lock` 上的 flock）。
+///
+/// 子进程就是本测试二进制自己：带 `RATOM_LOCK_CHILD` 环境变量时只做「试着抢席位」这一步，
+/// 抢到退出 1、被拒退出 0。
+#[test]
+fn writer_seat_is_exclusive_across_processes() -> Result<(), Box<dyn Error>> {
+    if let Ok(path) = std::env::var("RATOM_LOCK_CHILD") {
+        let got = ratom::FileSession::open_at(PathBuf::from(path)).is_ok();
+        // 留一句标记：父进程据此确认子进程真的跑到了这一步，而不是 libtest 一个用例都没选中。
+        eprintln!(
+            "child-lock-probe: {}",
+            if got { "acquired" } else { "refused" }
+        );
+        std::process::exit(if got { 1 } else { 0 });
+    }
+
+    let root = tmp_root("seat");
+    let store = FileSessionStore::at(root.clone());
+    let writer = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+
+    let out = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "writer_seat_is_exclusive_across_processes",
+            "--nocapture",
+        ])
+        .env("RATOM_LOCK_CHILD", writer.path())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("child-lock-probe: refused"),
+        "子进程没跑到抢席位那一步，这条测试等于没跑；stderr={stderr}"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "子进程不该抢到写者席位；stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&out.stdout),
+    );
+
+    drop(writer);
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+/// 写者与只读视图可以同时存在：写者照常写，视图只读，视图上任何写都被拒。
+#[tokio::test]
+async fn snapshot_view_reads_alongside_the_writer_but_refuses_to_write()
+-> Result<(), Box<dyn Error>> {
+    let root = tmp_root("snapshot");
+    let store = FileSessionStore::at(root.clone());
+    let mut writer = store.create(
+        Identity::Human("ray".into()),
+        Identity::Agent("a".into()),
+        None,
+        None,
+    )?;
+    let path = writer.path().to_path_buf();
+    let llm = Scripted::new(vec!["一"]);
+    writer.run(Agent::ask("问").llm(llm)).await?;
+
+    let mut view = ratom::FileSession::open_snapshot(path.clone())?;
+    assert!(view.is_readonly());
+    assert_eq!(
+        view.load()?.len(),
+        Session::load(&mut writer)?.len(),
+        "视图要看到写者已提交的消息"
+    );
+
+    // 三个写口都必须在只读视图上被拒，而不是只挡住 `append`。
+    let err = Session::append(&mut view, &Message::user("偷偷写")).unwrap_err();
+    assert!(err.to_string().contains("只读视图"), "append 应被拒: {err}");
+    assert!(Session::set_title(&mut view, Some("改名".into())).is_err());
+    assert!(view.truncate_files(0, 0).is_err());
+
+    // 写者仍然能写：视图不是第二把锁。
+    let before = fs::read_to_string(&path)?.lines().count();
+    Session::append(&mut writer, &Message::user("照常写"))?;
+    let after = fs::read_to_string(&path)?.lines().count();
+    assert_eq!(after, before + 1, "写者应追加一行，且只追加一行");
+
+    drop(view);
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
 /// `ref` 落在 `base` 之前被忽略；落在视图内按 `status` 渲染（摘要与占位两种形态）。
 #[tokio::test]
 async fn ref_renders_inside_the_view_and_is_ignored_before_base() -> Result<(), Box<dyn Error>> {

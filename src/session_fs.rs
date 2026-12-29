@@ -12,8 +12,10 @@
 //!
 //! 契约：文件内容 === 已提交轮次，一个不多一个不少；重建只搬磁盘上的事实，不补算。
 //!
-//! 单写者约束：同一个 `<id>` 同一时刻只被一个进程打开写入。跨进程并发写（一个进程
-//! `append`、另一个 `rewind` 重写整个文件）会互相覆盖，库不做跨进程加锁。
+//! 单写者约束：同一个 `<id>` 同一时刻只被一个**进程**打开写入。`open_at` 通过在
+//! `<id>.lock` 上取 `flock(LOCK_EX|LOCK_NB)` 拿到写者席位，拿不到就报错，而不是让两个
+//! 写者互相覆盖（一个 `append`、另一个 `rewind` 重写整个文件）。只要只想读（界面预览、
+//! 分叉取样、审计脚本），走 [`FileSession::open_snapshot`]：不加锁、不改盘，写操作直接拒绝。
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -271,6 +273,83 @@ impl FileSessionStore {
 
 // ───────────────────────────── 会话 ─────────────────────────────
 
+/// 本进程已握着的写者席位：`<id>` → (锁文件句柄, 持有几个视图)。
+///
+/// `flock` 认的是 **open file description**，不是进程：同一个进程里两次独立 `open`
+/// 同一把锁文件，第二次照样会 `EWOULDBLOCK`。所以进程内必须自己记一笔——同一进程里的
+/// 多个视图（写者 + 只读快照 + 界面预览）是调用方自己安排顺序的事，不该被自己的锁拦住；
+/// 真正会互相覆盖的是**跨进程**的两个写者，那才是这把锁要拦的。
+#[cfg(unix)]
+static SEATS: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (std::fs::File, usize)>>> =
+    std::sync::Mutex::new(None);
+
+/// 抢（或续持）写者席位。别的进程占着就报错，不排队、不等。
+#[cfg(unix)]
+fn acquire_seat(path: &Path) -> Result<(), Error> {
+    use std::os::unix::io::AsRawFd;
+
+    let mut guard = SEATS.lock().unwrap_or_else(|e| e.into_inner());
+    let seats = guard.get_or_insert_with(Default::default);
+    if let Some((_, holders)) = seats.get_mut(path) {
+        *holders += 1;
+        return Ok(());
+    }
+
+    let lock_path = path.with_extension("lock");
+    if let Some(dir) = lock_path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        fs::create_dir_all(dir).map_err(|e| Error::State(format!("创建会话目录失败: {e}")))?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| read_err(&lock_path, &e))?;
+    // SAFETY: fd 属于刚打开、随后存进 `SEATS` 的 `File`；`flock` 只碰这个 fd。
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(code) if code == libc::EWOULDBLOCK => Err(Error::State(format!(
+                "会话已被另一个进程打开（单写者）: {}；只想读请用 FileSession::open_snapshot",
+                path.display()
+            ))),
+            _ => Err(Error::State(format!(
+                "锁会话失败 {}: {err}",
+                lock_path.display()
+            ))),
+        };
+    }
+    seats.insert(path.to_path_buf(), (file, 1));
+    Ok(())
+}
+
+/// 还席位：最后一个持有者离开时关 fd，`flock` 随 close 释放。
+#[cfg(unix)]
+fn release_seat(path: &Path) {
+    let mut guard = SEATS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(seats) = guard.as_mut() else { return };
+    let Some((_, holders)) = seats.get_mut(path) else {
+        return;
+    };
+    *holders -= 1;
+    if *holders == 0 {
+        // 移除即 drop → close → 解锁。
+        seats.remove(path);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FileSession {
+    fn drop(&mut self) {
+        if self.seated {
+            release_seat(&self.path);
+        }
+    }
+}
+
 /// 文件会话：`append` 追一行，`load` 读回全部，状态下挂在 `SessionState`。
 pub struct FileSession {
     id: SessionId,
@@ -281,11 +360,36 @@ pub struct FileSession {
     messages: Vec<Message>,
     state: SessionState,
     fsync: bool,
+    /// 只读视图（`open_snapshot`）：任何写操作都拒绝。
+    readonly: bool,
+    /// 是否握着写者席位（`open_at` 拿的，跨进程互斥）。
+    #[cfg(unix)]
+    seated: bool,
 }
 
 impl FileSession {
-    /// 从一个具体文件打开（不存在的文件按空会话处理，首次 `append` 时创建）。
+    /// 从一个具体文件打开，成为本进程的**写者**（不存在的文件按空会话处理，首次 `append` 时创建）。
+    ///
+    /// 别的进程已经握着这个会话就报 `Error::State`——宁可报错，也不让两个写者互相覆盖。
     pub fn open_at(path: PathBuf) -> Result<Self, Error> {
+        #[cfg(unix)]
+        acquire_seat(&path)?;
+        let mut me = Self::load(path, false)?;
+        #[cfg(unix)]
+        {
+            me.seated = true;
+        }
+        Ok(me)
+    }
+
+    /// 以**只读视图**打开同一个会话：不加锁、不改盘（末行残片只忽略不截断），写操作一律报错。
+    ///
+    /// 给「写者正在跑、我只想看一眼」的场合用：读盘是安全的，写盘不是。
+    pub fn open_snapshot(path: PathBuf) -> Result<Self, Error> {
+        Self::load(path, true)
+    }
+
+    fn load(path: PathBuf, readonly: bool) -> Result<Self, Error> {
         if path.to_string_lossy().ends_with(".usage.jsonl") {
             return Err(Error::State(format!(
                 "那是用量旁路，不是会话: {}",
@@ -310,11 +414,14 @@ impl FileSession {
             let (records, truncate_to) = read_records(&path)?;
             if let Some(at) = truncate_to {
                 // 末行是崩溃残行：物理截掉，否则后续 append 全接在坏行后面。
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&path)
-                    .map_err(|e| read_err(&path, &e))?;
-                file.set_len(at).map_err(|e| read_err(&path, &e))?;
+                // 只读视图不动别人的盘：残行直接忽略，写者下次进来自己收拾。
+                if !readonly {
+                    let file = OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .map_err(|e| read_err(&path, &e))?;
+                    file.set_len(at).map_err(|e| read_err(&path, &e))?;
+                }
             }
             for rec in records {
                 match rec.get("t").and_then(Value::as_str) {
@@ -378,7 +485,26 @@ impl FileSession {
             messages,
             state,
             fsync: true,
+            readonly,
+            #[cfg(unix)]
+            seated: false,
         })
+    }
+
+    /// 是不是只读视图（`open_snapshot` 打的）。
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    /// 只读视图上任何写操作都在这里被挡住——不在深处留下一半写入。
+    fn ensure_writable(&self) -> Result<(), Error> {
+        if self.readonly {
+            return Err(Error::State(format!(
+                "只读视图不能写会话: {}",
+                self.path.display()
+            )));
+        }
+        Ok(())
     }
 
     /// 关掉逐行 `sync_data`（批量导入、离线重放时换吞吐）。默认开：拔电不丢已提交的消息。
@@ -424,6 +550,7 @@ impl FileSession {
     /// 文件还不存在时补一条 `open` 首行：首行即会话本身，缺了它 `sponsor` / `responder`
     /// 就成了读侧的默认值——那是在虚构身份。
     fn ensure_open(&self) -> Result<(), Error> {
+        self.ensure_writable()?;
         if self.path.exists() {
             return Ok(());
         }
@@ -529,6 +656,7 @@ impl FileSession {
 
     /// 父线留一条 `fork` 记录，指向派生的子会话。
     pub fn append_fork_record(&self, into: &SessionId, from_seq: u64) -> Result<(), Error> {
+        self.ensure_writable()?;
         let line =
             json!({"t": "fork", "v": 1, "at": now_ms(), "from": from_seq, "into": into.as_str()});
         append_line(&self.path, &line.to_string(), self.fsync)
@@ -539,6 +667,7 @@ impl FileSession {
     /// `fork` / `ref` 这类派生记录按边界过滤：指向已删区间的丢弃，仍有效的原样保留
     /// （子会话可能还引用那段前缀）；不认识的宿主记录一律保留——库不替宿主做删除决定。
     pub fn truncate_files(&self, keep: u64, keep_turns: usize) -> Result<(), Error> {
+        self.ensure_writable()?;
         let open = read_open_record(&self.path)?;
         let mut out = String::new();
         if let Some(open) = open {
@@ -603,6 +732,7 @@ impl Session for FileSession {
     ///
     /// 清除即写入空文件，读回为 `None`；会话正文一行不动。
     fn set_title(&mut self, title: Option<String>) -> Result<(), Error> {
+        self.ensure_writable()?;
         let clean = crate::session::normalize_title(title);
         let text = clean.as_deref().unwrap_or_default();
         if let Some(dir) = self.path.parent()
@@ -638,6 +768,7 @@ impl Session for FileSession {
     }
 
     fn rewind(&mut self, turn: usize) -> Result<Rewind, Error> {
+        self.ensure_writable()?;
         let planned = self.state.plan_rewind(turn);
         if planned.dropped_turns == 0 {
             return Ok(planned);

@@ -49,9 +49,18 @@ impl Transport for NativeTransport {
         };
         let status = resp.status();
         if !status.is_success() {
+            // 先取 `Retry-After`：`read_error_body` 会把整个响应吃掉。
+            // 只认「秒数」这种写法（HTTP-date 要额外解析，且主流网关都发秒数）。
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
             return Err(LlmError::Http {
                 status: status.as_u16(),
                 body: read_error_body(resp).await,
+                retry_after,
             });
         }
         let stream = resp
