@@ -309,6 +309,24 @@ pub struct Message {
 /// 消息来源标记：工具读取的图片附件。
 pub const SOURCE_TOOL_VISION: &str = "tool_vision";
 
+/// 空白消息（`Role::User`、无内容、无时刻）。给外部「先建再填」和
+/// `Message { role, ..Default::default() }` 用：`Message` 的字段会继续长，
+/// 靠它构造的代码不必每加一个字段就改一次。
+impl Default for Message {
+    fn default() -> Self {
+        Self {
+            role: Role::User,
+            content: Vec::new(),
+            reasoning: None,
+            refusal: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            source: None,
+            at: None,
+        }
+    }
+}
+
 impl Message {
     /// 构造 system 消息。
     pub fn system(text: impl Into<Arc<str>>) -> Self {

@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-ratom = "0.3.0"   # 本地开发可改用 path
+ratom = "0.4.0"   # 本地开发可改用 path
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # 宿主自己的异步入口
 serde_json = "1"     # 自定义工具时解析参数
 ```
@@ -22,7 +22,7 @@ serde_json = "1"     # 自定义工具时解析参数
 只要纯循环内核：
 
 ```toml
-ratom = { version = "0.3.0", default-features = false }
+ratom = { version = "0.4.0", default-features = false }
 ```
 
 ## 二、入口
