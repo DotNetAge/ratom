@@ -86,15 +86,15 @@
 | `delta.reasoning_content` / `delta.reasoning` | 已支持 | serde `alias` 同时接受，`Chunk::Thinking` |
 | `delta.refusal` | **本轮补齐** | `Chunk::Refusal` → `RefusalDelta`；以前被错映射成 `Content` |
 | `delta.tool_calls[]` | 已支持 | 按 `index` 合并，`id`/`name` 覆盖，`arguments` 追加 |
-| `delta.role` | 已支持 | 忽略（角色由上下文决定） |
+| `delta.role` | 忽略 | `WireDelta` 不声明该字段，serde 丢弃未知键（角色由上下文决定，用不上） |
 | `delta.function_call` | 不做 | 官方弃用，用 `tool_calls` |
 | `finish_reason` | 已支持 | `stop`/`length`/`tool_calls`/`content_filter`/`function_call` 原样透传；**判定权在 `AfterLlm` 钩子**（`AfterLlm.finish_reason`），内核不据它改流程——下一轮走不走只看有没有 `tool_calls`。`length`（被截断）与 `content_filter`（被拦）内核不会报警，钩子不处理就是静默；`length` 且参数被砍半时，工具侧会以「参数解析失败」回给模型让它重写，所以不会崩、但会多烧一轮 |
 | `finish_reason` 为空串 | 已支持 | 流未给 `finish_reason` 时按正常结束处理 |
 | `usage`（尾帧） | 已支持 | `stream_options.include_usage` 时出现，`Chunk::Done.usage` |
-| `id` / `created` / `model` / `object` | 已支持 | 解析但不透出（宿主若要，可从事件外自行读原始流） |
+| `id` / `created` / `model` / `object` | 不解析 | 响应信封字段，`WireChunk` 只声明 `choices` / `usage` / `error`，其余键由 serde 丢弃。要留证（例如记 `id` 做对账）就在 transport 层抓原始字节，内核不替宿主存这段话 |
 | `system_fingerprint` | 不做 | 属「端点侧模型版本指纹」，内核不做模型版本判定 |
 | `service_tier`（响应侧） | 不做 | 响应里回报实际档位；内核只发请求，不用回读值做决策 |
-| `obfuscation` | 不做 | 分片混淆字段，只为流量混淆存在，对语义无影响 |
+| `obfuscation` | 不解析 | 分片混淆字段，只为流量混淆存在，对语义无影响，serde 直接丢弃 |
 | SSE `error` 帧 | 已支持 | → `LlmError::Protocol` |
 | `[DONE]` | 已支持 | 归一化为 `Chunk::Done` 恰好一次 |
 
