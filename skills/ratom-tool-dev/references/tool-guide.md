@@ -304,7 +304,7 @@ impl Tool for ReadFile {
 }
 ```
 
-- `RunCx` is constructed and passed in by the kernel; external code cannot construct it itself (`RunCx::new` is a crate-internal API). For offline tests drive `Agent` with a custom `Llm`, see Section 11.
+- `RunCx` is constructed by the kernel at run time and passed in (`RunCx::new` is a crate-internal API). `RunCx::detached(lang)` can build a context with no run ownership (its own cancel token, empty extensions, fixed `RunId`) — use it only for offline calls to `Llm::stream` / `Llm::complete`; to test tools, keep driving `Agent` with a custom `Llm`, see Section 11.
 - A later injection of the same type overrides an earlier one; `cx.get` returns a borrow and must not be held across `await` (clone the data you need first).
 - `std::fs::read_to_string` in the example above is blocking IO; reading large files on a single-threaded runtime occupies the thread, so production tools can switch to async IO or `tokio::task::spawn_blocking`.
 

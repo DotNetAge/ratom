@@ -170,6 +170,19 @@ impl RunCx {
         }
     }
 
+    /// 造一个「没有 Agent、没有会话」的运行上下文，只够直接调模型用。
+    ///
+    /// 取消令牌是新的（没人能取消它）、值表是空的。`Llm::complete` 就是拿它调
+    /// `stream` 的——那条路上没有 system prompt、没有工具、没有历史，也不落盘。
+    pub fn detached(lang: Lang) -> Self {
+        Self::new(
+            Cancel::new(),
+            Extensions::new(),
+            RunId::from("complete"),
+            lang,
+        )
+    }
+
     /// 派生一份绑定到某次工具调用的上下文（内核内部用）。
     pub(crate) fn with_output(&self, output: Option<OutputSink>) -> Self {
         Self {

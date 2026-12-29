@@ -44,6 +44,7 @@ Answer: `grep -rn TODO src/` finds 12 hits, mostly in agent.rs and llm/openai.rs
 13. Live tool output: a running tool can push `ToolOutputDelta` events so the user watches a long command progress, while the model still receives one complete result.
 14. Transient failures are absorbed in the kernel: `Retry-After` first, otherwise exponential backoff, the wait is interruptible by `cancel`, and every wait emits `LlmRetry` so a UI can say "rate-limited, retrying".
 15. OpenAI wire format, filled in: 19 typed request parameters (`tool_choice`, `response_format`, `reasoning_effort`, `service_tier`, …), `image_url.detail`, refusal kept separate from content, and token usage broken down into cached / cache-write / reasoning / audio / image parts. What is deliberately left out, and why, is listed field by field in [docs/OPENAI-COMPLIANCE.md](docs/OPENAI-COMPLIANCE.md).
+16. One-shot calls without a session: `Llm::complete` consumes the same stream and folds it into a single `Message` — for titles, endpoint probes, or any "just one sentence" call, with no session, no events, and no tool loop.
 
 ## Safety
 

@@ -44,6 +44,7 @@ $ ratom "src/ 里哪些文件提到了 TODO？"
 13. 工具输出看得见：执行中的工具可推送 `ToolOutputDelta` 事件，长命令的进度实时呈现，而模型收到的仍是完整的一段结果
 14. 瞬时故障自己扛：`Retry-After` 优先，否则指数退避，等待可被 `cancel` 立刻打断，每次退避发一条 `LlmRetry`，界面才说得清「被限流了，正在重试」
 15. OpenAI 线格式补齐：19 个类型化请求参数（`tool_choice`、`response_format`、`reasoning_effort`、`service_tier` 等）、`image_url.detail`、拒答与正文分列、token 用量细到缓存命中/缓存写入/推理/音频/图片
+16. 不建会话也能要一句话：`Llm::complete` 消费同一条流并聚合成一条 `Message`——起标题、探端点或任何「只要一句」的调用，不需要会话、不发事件、不走工具循环
 
 ## 安全
 

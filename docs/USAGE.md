@@ -238,21 +238,60 @@ let out = Agent::ask("你好").llm(llm).run().await?;
 
 `OpenAi::from_env()` 从三个 `RATOM_*` 环境变量取默认值；服务端未返回 `usage` 时事件里的 `usage` 为 `None`。
 
-接非 OpenAI 兼容端点时实现 `Llm`，该 trait 只有一个方法：
+接非 OpenAI 兼容端点时实现 `Llm`。要实现的只有一个方法 `stream`；`complete` 是 trait 给好的默认方法，不要重写：
 
 ```rust
-use ratom::{ChatRequest, Llm, LlmError, LlmStream};
+use ratom::{ChatRequest, Llm, LlmError, LlmStream, RunCx};
 
 struct MyLlm;
 
 #[async_trait::async_trait]
 impl Llm for MyLlm {
-    async fn stream(&self, req: ChatRequest) -> Result<LlmStream, LlmError> {
-        // 返回 Chunk 的增量流：思考增量 / 文本增量 / 工具调用增量 / 结束
+    async fn stream(&self, cx: &RunCx, req: ChatRequest) -> Result<LlmStream, LlmError> {
+        // cx 里有取消令牌与扩展表；返回 Chunk 的增量流：
+        // 思考增量 / 文本增量 / 拒答增量 / 工具调用增量 / 结束
         todo!()
     }
 }
 ```
+
+### 单次无状态调用（`Llm::complete`）
+
+不建会话、不带 system prompt、不带工具，只要一句回答时用 `complete`。它把 `stream` 收完，聚合成一条 `Message`，不产生任何事件、不落盘：
+
+```rust
+use ratom::{ChatRequest, Llm, Message, ModelParams, OpenAi};
+
+let llm = OpenAi::new("qwen3.5:2b")
+    .base_url("http://localhost:11434/v1")
+    .api_key("ollama");
+
+let done = llm
+    .complete(ChatRequest {
+        model: "qwen3.5:2b".into(),
+        messages: vec![Message::user(
+            "把下面这句话概括成一个不超过 12 个字的标题，只输出标题：\n\n登录接口偶发 502，怀疑网关超时",
+        )],
+        tools: Vec::new(),
+        temperature: 0.2,
+        thinking: false,
+        params: ModelParams {
+            max_tokens: Some(32),
+            ..Default::default()
+        },
+    })
+    .await?;
+
+println!("{}", done.message.text());      // 网关超时导致登录 502
+println!("{:?}", done.finish_reason);     // "stop"
+println!("{:?}", done.usage);             // None 表示端点没报用量
+```
+
+`Completion` 三个字段：`message`（assistant 消息，`reasoning` / `refusal` / `tool_calls` 都在里面）、`finish_reason`（流尾归一化值，没收到 `Done` 时是空串）、`usage`（端点没报则为 `None`，**`None` 不等于 0**）。
+
+- 聚合逻辑与 `Agent::run` 共用 `accum::Accum`，所以工具调用增量的合流规则、单轮工具调用上限（64）完全一致；越界索引仍返回 `LlmError::Protocol`。
+- 它内部用 `RunCx::detached(Lang::En)` 造上下文：**没有外部取消入口**。要能中断就自己实现 `stream` + 自己的 `RunCx`。
+- 要带工具、要多轮、要记历史，仍然走 `Agent`——`complete` 不循环、不执行工具。
 
 ## 八、工具接入
 

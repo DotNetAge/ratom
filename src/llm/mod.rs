@@ -9,12 +9,14 @@ use std::collections::BTreeMap;
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::accum::{Accum, TOOL_CALL_LIMIT};
 use crate::context::RunCx;
 use crate::error::LlmError;
+use crate::lang::Lang;
 use crate::message::{Message, ToolCallDelta, ToolSpec, Usage};
 
 /// 请求体中已由类型化字段占用、禁止经 [`ModelParams::extra`] 覆盖或重复的顶层键。
@@ -312,9 +314,61 @@ pub enum Chunk {
 /// 模型流。
 pub type LlmStream = Pin<Box<dyn Stream<Item = Result<Chunk, LlmError>> + Send>>;
 
+/// 一次不带头尾的单次调用结果：一条 assistant 消息 + 端点给的结束原因与用量。
+#[derive(Debug, Clone)]
+pub struct Completion {
+    /// 收完的 assistant 消息（正文 / 思考 / 拒绝 / 工具调用都在里面）。
+    pub message: Message,
+    /// 端点给的 `finish_reason`；缺失时为空串。
+    pub finish_reason: String,
+    /// 端点报的用量；不支持时为 `None`。
+    pub usage: Option<Usage>,
+}
+
 /// 模型客户端接口：内核只走流式一条路径。
 #[async_trait]
 pub trait Llm: Send + Sync {
     /// 发起一轮流式调用。
     async fn stream(&self, cx: &RunCx, req: ChatRequest) -> Result<LlmStream, LlmError>;
+
+    /// 单次调用：把 [`Llm::stream`] 一口气收完。
+    ///
+    /// 这条路**没有 Agent、没有会话、没有 system prompt、没有工具循环**，也不落盘
+    /// ——给「只要一句话」的场景用（起标题、探测端点、宿主自己的 `complete`）。
+    /// 想带工具、想多轮、想记历史，就得用 `Agent`。
+    ///
+    /// 取消：这里没有外部取消入口（`RunCx::detached` 造的是独立令牌），
+    /// 要能中断就自己用 `stream` + 自己的 `RunCx`。
+    async fn complete(&self, req: ChatRequest) -> Result<Completion, LlmError> {
+        let cx = RunCx::detached(Lang::En);
+        let mut stream = self.stream(&cx, req).await?;
+        let mut acc = Accum::new();
+        let mut finish_reason = String::new();
+        let mut usage = None;
+        while let Some(item) = stream.next().await {
+            match item? {
+                Chunk::Content(s) => acc.push_content(&s),
+                Chunk::Thinking(s) => acc.push_reasoning(&s),
+                Chunk::Refusal(s) => acc.push_refusal(&s),
+                Chunk::ToolCall(delta) => acc.merge_tool_delta(delta),
+                Chunk::Done {
+                    finish_reason: fr,
+                    usage: u,
+                } => {
+                    finish_reason = fr;
+                    usage = u;
+                }
+            }
+        }
+        if acc.overflowed() {
+            return Err(LlmError::Protocol(format!(
+                "工具调用数量超出单轮上限 {TOOL_CALL_LIMIT}（模型返回了异常的工具索引）"
+            )));
+        }
+        Ok(Completion {
+            message: acc.finish(),
+            finish_reason,
+            usage,
+        })
+    }
 }

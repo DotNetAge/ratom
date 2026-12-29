@@ -243,21 +243,49 @@ let out = Agent::ask("你好").llm(llm).run().await?;
 
 `OpenAi::from_env()` 从三个 `RATOM_*` 环境变量取默认值；服务端未返回 `usage` 时事件里的 `usage` 为 `None`。
 
-接非 OpenAI 兼容端点时实现 `Llm`，该 trait 只有一个方法：
+接非 OpenAI 兼容端点时实现 `Llm`。只需实现 `stream`；`complete` 是 trait 的默认方法，不要重写：
 
 ```rust
-use ratom::{ChatRequest, Llm, LlmError, LlmStream};
+use ratom::{ChatRequest, Llm, LlmError, LlmStream, RunCx};
 
 struct MyLlm;
 
 #[async_trait::async_trait]
 impl Llm for MyLlm {
-    async fn stream(&self, req: ChatRequest) -> Result<LlmStream, LlmError> {
-        // 返回 Chunk 的增量流：思考增量 / 文本增量 / 工具调用增量 / 结束
+    async fn stream(&self, cx: &RunCx, req: ChatRequest) -> Result<LlmStream, LlmError> {
+        // 返回 Chunk 的增量流：思考增量 / 文本增量 / 拒答增量 / 工具调用增量 / 结束
         todo!()
     }
 }
 ```
+
+### 单次无状态调用（`Llm::complete`）
+
+不建会话、不带 system prompt、不带工具，只要一句回答：
+
+```rust
+use ratom::{ChatRequest, Llm, Message, ModelParams, OpenAi};
+
+let llm = OpenAi::new("qwen3.5:2b")
+    .base_url("http://localhost:11434/v1")
+    .api_key("ollama");
+
+let done = llm
+    .complete(ChatRequest {
+        model: "qwen3.5:2b".into(),
+        messages: vec![Message::user("把这句话概括成不超过 12 字的标题：登录接口偶发 502")],
+        tools: Vec::new(),
+        temperature: 0.2,
+        thinking: false,
+        params: ModelParams { max_tokens: Some(32), ..Default::default() },
+    })
+    .await?;
+
+println!("{}", done.message.text());
+println!("{:?} {:?}", done.finish_reason, done.usage);
+```
+
+`Completion { message, finish_reason, usage }`；聚合与 `Agent::run` 共用 `accum::Accum`（工具调用上限同为 64）；内部用 `RunCx::detached(Lang::En)`，**没有外部取消入口**；不循环、不执行工具、不落盘。
 
 ## 八、工具接入
 

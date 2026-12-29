@@ -243,21 +243,49 @@ let out = Agent::ask("Hello").llm(llm).run().await?;
 
 `OpenAi::from_env()` takes defaults from the three `RATOM_*` environment variables; when the server returns no `usage`, the `usage` in events is `None`.
 
-To connect a non-OpenAI-compatible endpoint implement `Llm`; the trait has only one method:
+To connect a non-OpenAI-compatible endpoint implement `Llm`. Only `stream` needs code; `complete` is a provided default — do not override it:
 
 ```rust
-use ratom::{ChatRequest, Llm, LlmError, LlmStream};
+use ratom::{ChatRequest, Llm, LlmError, LlmStream, RunCx};
 
 struct MyLlm;
 
 #[async_trait::async_trait]
 impl Llm for MyLlm {
-    async fn stream(&self, req: ChatRequest) -> Result<LlmStream, LlmError> {
-        // Return a delta stream of Chunks: thinking deltas / text deltas / tool call deltas / end
+    async fn stream(&self, cx: &RunCx, req: ChatRequest) -> Result<LlmStream, LlmError> {
+        // Return a delta stream of Chunks: thinking / text / refusal / tool call deltas / end
         todo!()
     }
 }
 ```
+
+### One-shot calls without a session (`Llm::complete`)
+
+No session, no system prompt, no tools — just one answer:
+
+```rust
+use ratom::{ChatRequest, Llm, Message, ModelParams, OpenAi};
+
+let llm = OpenAi::new("qwen3.5:2b")
+    .base_url("http://localhost:11434/v1")
+    .api_key("ollama");
+
+let done = llm
+    .complete(ChatRequest {
+        model: "qwen3.5:2b".into(),
+        messages: vec![Message::user("Summarize in under 8 words: login endpoint returns 502 intermittently")],
+        tools: Vec::new(),
+        temperature: 0.2,
+        thinking: false,
+        params: ModelParams { max_tokens: Some(32), ..Default::default() },
+    })
+    .await?;
+
+println!("{}", done.message.text());
+println!("{:?} {:?}", done.finish_reason, done.usage);
+```
+
+`Completion { message, finish_reason, usage }`. Aggregation is shared with `Agent::run` via `accum::Accum` (same 64 tool-call cap); it builds its context with `RunCx::detached(Lang::En)`, so **there is no external cancel handle**; it does not loop, does not execute tools, and persists nothing.
 
 ## 8. Tool Integration
 

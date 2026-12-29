@@ -308,7 +308,7 @@ impl Tool for ReadFile {
 }
 ```
 
-- `RunCx` 由内核构造并传入，外部代码不能自行构造（`RunCx::new` 是 crate 内部 API）；离线测试请通过自定义 `Llm` 驱动 `Agent`，见第十一节。
+- `RunCx` 由内核在运行时构造并传入（`RunCx::new` 是 crate 内部 API）。`RunCx::detached(lang)` 能在外部造一个没有运行归属的上下文（独立取消令牌、空扩展表、固定 `RunId`），只适合离线调 `Llm::stream` / `Llm::complete`；测工具仍用自定义 `Llm` 驱动 `Agent`，见第十一节。
 - 同类型值后注入覆盖先注入；`cx.get` 返回借用，不能跨 `await` 持有（必要时先 `clone` 所需数据）。
 - 上例的 `std::fs::read_to_string` 是阻塞 IO；在单线程运行时上读取大文件会占住线程，生产工具可改用异步 IO 或 `tokio::task::spawn_blocking`。
 

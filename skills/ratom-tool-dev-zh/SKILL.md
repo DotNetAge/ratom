@@ -234,7 +234,7 @@ impl ToolExecutor for LoggingExecutor {
 
 ### 8. 测试工具
 
-`RunCx::new` 是 crate 内部 API，外部无法直接构造；离线测试两条路：
+`RunCx::new` 是 crate 内部 API。`RunCx::detached(lang)` 能造一个没有运行归属的上下文（独立取消令牌、空扩展表），只用于离线调 `Llm::stream` / `Llm::complete`；测工具本身仍是这两条路：
 
 1. 把参数校验、路径检查、格式化输出抽成普通函数单测。
 2. 用自定义 `Llm` 返回固定 `Chunk` 序列驱动 `Agent`：第一轮返回若干 `Chunk::ToolCall(ToolCallDelta { index, id: Some(..), name: Some(..), arguments: Some(..) })` 加 `Chunk::Done`，补答复重起后第二轮返回 `Chunk::Content` 加 `Chunk::Done`。完整可运行程序（含 `ScriptedLlm` 与「停 → 补答复 → 重起」）见 `references/tool-guide.md` 第十三节。
@@ -269,6 +269,6 @@ impl ToolExecutor for LoggingExecutor {
 | 模型看不到工具 | `.executor` 忽略 `.tool`，或 `tools(lang)` 返回空 | 改用 `.tool()`，或让 `tools(lang)` 返回完整 `ToolSpec` |
 | 工具失败但 `success=true` | 返回了 `Ok(ToolResult)` 而非 `Err` | 改为 `Err(...)` 返回 |
 | 补答复后动作没执行 | 内核不重跑那个工具 | 宿主批准时执行动作并写入 `Message::tool`，或依赖重入式授权 |
-| 外部测试构造不了 `RunCx` | `RunCx::new` 为 crate 内部 API | 用自定义 `Llm` 驱动 `Agent`，或抽纯函数单测 |
+| 外部测试构造不了 `RunCx` | `RunCx::new` 为 crate 内部 API；`detached` 造的上下文不读运行状态 | 用自定义 `Llm` 驱动 `Agent`，或抽纯函数单测 |
 | 工具结果让上下文爆炸 | 输出未截断且每轮重发 | 截断输出并告知模型已截断 |
 | 取消后子进程残留 | 未终止进程组 | 取消/超时分支杀掉进程组并等待退出 |

@@ -235,7 +235,7 @@ impl ToolExecutor for LoggingExecutor {
 
 ### 8. Testing Tools
 
-`RunCx::new` is a crate-internal API and cannot be constructed from outside; there are two offline testing routes:
+`RunCx::new` is a crate-internal API. `RunCx::detached(lang)` builds a context with no run ownership (own cancel token, empty extensions) and is meant only for offline calls to `Llm::stream` / `Llm::complete`; for testing tools themselves there are still two routes:
 
 1. Extract parameter validation, path checks and output formatting into plain functions and unit-test them.
 2. Drive `Agent` with a custom `Llm` that returns a fixed sequence of `Chunk`s: the first round returns several `Chunk::ToolCall(ToolCallDelta { index, id: Some(..), name: Some(..), arguments: Some(..) })` plus `Chunk::Done`, and after the reply is supplied and the run restarted, the second round returns `Chunk::Content` plus `Chunk::Done`. For a complete runnable program (including `ScriptedLlm` and "stop → supply reply → restart") see `references/tool-guide.md` Section 13.
@@ -270,6 +270,6 @@ impl ToolExecutor for LoggingExecutor {
 | The model cannot see the tool | `.executor` ignores `.tool`, or `tools(lang)` returns empty | Switch back to `.tool()`, or have `tools(lang)` return complete `ToolSpec`s |
 | The tool fails but `success=true` | Returned `Ok(ToolResult)` instead of `Err` | Return `Err(...)` instead |
 | The action is not executed after the reply is supplied | The kernel does not re-run that tool | Have the host perform the action when approving and write it into `Message::tool`, or rely on re-entrant authorization |
-| External tests cannot construct `RunCx` | `RunCx::new` is a crate-internal API | Drive `Agent` with a custom `Llm`, or extract plain functions for unit tests |
+| External tests cannot construct `RunCx` | `RunCx::new` is crate-internal; a `detached` context carries no run state | Drive `Agent` with a custom `Llm`, or extract plain functions for unit tests |
 | Tool results blow up the context | Output is not truncated and is resent every round | Truncate the output and tell the model it was truncated |
 | Child processes linger after cancellation | The process group was not terminated | Kill the process group in the cancel/timeout branch and wait for exit |

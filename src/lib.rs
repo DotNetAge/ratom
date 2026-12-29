@@ -33,6 +33,7 @@
 
 #![warn(missing_docs)]
 
+pub mod accum;
 pub mod agent;
 mod base64;
 pub mod context;
@@ -71,8 +72,8 @@ pub use lang::Lang;
 #[cfg(feature = "openai")]
 pub use llm::OpenAi;
 pub use llm::{
-    ChatRequest, Chunk, Llm, LlmStream, ModelParams, RESERVED_WIRE_KEYS, ReasoningEffort,
-    ResponseFormat, ServiceTier, ToolChoice, Verbosity, validate_extra,
+    ChatRequest, Chunk, Completion, Llm, LlmStream, ModelParams, RESERVED_WIRE_KEYS,
+    ReasoningEffort, ResponseFormat, ServiceTier, ToolChoice, Verbosity, validate_extra,
 };
 pub use mcp::{McpConfig, McpServerConfig, McpToolProvider};
 pub use message::{

@@ -11,6 +11,7 @@ use futures::future::{Either, select};
 use serde_json::Value;
 use web_time::Instant;
 
+use crate::accum::{Accum, TOOL_CALL_LIMIT};
 use crate::base64::base64_encode;
 use crate::context::{Cancel, Extensions, RunCx};
 #[cfg(test)]
@@ -23,7 +24,7 @@ use crate::lang::{Lang, pick};
 #[cfg(feature = "openai")]
 use crate::llm::OpenAi;
 use crate::llm::{ChatRequest, Chunk, Llm, ModelParams};
-use crate::message::{Message, Part, Role, ToolCall, ToolCallDelta, ToolSpec, Usage};
+use crate::message::{Message, Part, Role, ToolCall, ToolSpec, Usage};
 use crate::output::{OutputSink, TOOL_STREAM_MAX_CHARS};
 #[cfg(feature = "control")]
 use crate::runtime::Registry;
@@ -51,10 +52,6 @@ pub const DEFAULT_THINKING: bool = true;
 pub const DEFAULT_ECHO_REASONING: bool = true;
 
 type EventFn = Arc<dyn Fn(Event) + Send + Sync>;
-
-/// 单轮允许的工具调用数量上限。`ToolCallDelta.index` 来自模型输出，属于不可信输入：
-/// 不设上界时一个异常 index 就能让累积器按它扩容到任意大小。
-const MAX_TOOL_CALLS_PER_TURN: usize = 64;
 
 /// 孤儿 `tool_call` 的补位文案（中文 pack）。模型可见，逐字固定。
 const MISSING_TOOL_RESULT: &str = "工具调用未执行: 会话在结果返回前中断";
@@ -1291,7 +1288,7 @@ async fn round_once(
         Either::Right(_) => return Err(Error::Cancelled),
     };
 
-    let mut acc = MessageAcc::default();
+    let mut acc = Accum::new();
     let mut finish_reason = String::new();
     let mut usage: Option<Usage> = None;
     loop {
@@ -1337,107 +1334,13 @@ async fn round_once(
             }
         }
     }
-    if acc.overflow {
+    if acc.overflowed() {
         return Err(Error::Llm(LlmError::Protocol(format!(
-            "工具调用数量超出单轮上限 {MAX_TOOL_CALLS_PER_TURN}（模型返回了异常的工具索引）"
+            "工具调用数量超出单轮上限 {TOOL_CALL_LIMIT}（模型返回了异常的工具索引）"
         ))));
     }
     emit(&cfg.on_event, Event::ThinkingDone);
     Ok((acc.finish(), finish_reason, usage))
-}
-
-#[derive(Default)]
-struct MessageAcc {
-    content: String,
-    reasoning: String,
-    refusal: String,
-    tool_calls: Vec<Option<ToolCallAcc>>,
-    /// 出现越界 index：交由 `round()` 转成协议错误，不静默丢弃。
-    overflow: bool,
-}
-
-#[derive(Default)]
-struct ToolCallAcc {
-    id: String,
-    name: String,
-    arguments: String,
-}
-
-impl MessageAcc {
-    fn push_content(&mut self, s: &str) {
-        self.content.push_str(s);
-    }
-
-    fn push_reasoning(&mut self, s: &str) {
-        self.reasoning.push_str(s);
-    }
-
-    fn push_refusal(&mut self, s: &str) {
-        self.refusal.push_str(s);
-    }
-
-    fn merge_tool_delta(&mut self, delta: ToolCallDelta) {
-        if delta.index >= MAX_TOOL_CALLS_PER_TURN {
-            self.overflow = true;
-            return;
-        }
-        if self.tool_calls.len() <= delta.index {
-            self.tool_calls.resize_with(delta.index + 1, || None);
-        }
-        let slot = self.tool_calls[delta.index].get_or_insert_with(ToolCallAcc::default);
-        if let Some(id) = delta.id
-            && !id.is_empty()
-        {
-            slot.id = id;
-        }
-        if let Some(name) = delta.name
-            && !name.is_empty()
-        {
-            slot.name = name;
-        }
-        if let Some(arguments) = delta.arguments
-            && !arguments.is_empty()
-        {
-            slot.arguments.push_str(&arguments);
-        }
-    }
-
-    fn finish(self) -> Message {
-        let tool_calls = self
-            .tool_calls
-            .into_iter()
-            .flatten()
-            .map(|t| crate::message::ToolCall {
-                id: t.id,
-                name: t.name,
-                arguments: t.arguments.into(),
-            })
-            .collect();
-        Message {
-            role: crate::message::Role::Assistant,
-            content: if self.content.is_empty() {
-                Vec::new()
-            } else {
-                vec![Part::Text {
-                    text: self.content.into(),
-                }]
-            },
-            reasoning: if self.reasoning.is_empty() {
-                None
-            } else {
-                Some(self.reasoning.into())
-            },
-            refusal: if self.refusal.is_empty() {
-                None
-            } else {
-                Some(self.refusal.into())
-            },
-            tool_calls,
-            tool_call_id: None,
-            // assistant 的正文是模型写的，不是注入物。
-            source: None,
-        }
-    }
 }
 
 /// 拼起始消息序列：`system?` + 起点历史 + 首问 + 图片。
