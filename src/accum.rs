@@ -120,6 +120,8 @@ impl Accum {
             tool_call_id: None,
             // assistant 的正文是模型写的，不是注入物。
             source: None,
+            // 时刻由落进会话那一刻统一打（`append_message`），这里不猜。
+            at: None,
         }
     }
 }

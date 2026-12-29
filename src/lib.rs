@@ -106,3 +106,13 @@ pub use tools::Bash;
 #[cfg(all(feature = "tools", not(target_arch = "wasm32")))]
 pub use tools::SubagentTool;
 pub use transport::{ByteStream, Transport};
+
+/// 现在的 Unix 毫秒。内核只有这一处取墙钟：消息时间戳、会话档案里的 `at`、
+/// 轮次起止都用它，避免同一份档案里出现两套时钟口径。
+#[must_use]
+pub fn now_ms() -> u64 {
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

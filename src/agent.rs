@@ -153,6 +153,9 @@ impl Outcome {
 pub struct Agent {
     system: Option<String>,
     question: Option<String>,
+    /// 首问的产生时刻（Unix 毫秒）。会话起跑时由会话给定，与会话消息线上那条
+    /// user 消息**同一个时刻**；`Agent::ask` 直连（不建会话）时为 `None`，落地时现取。
+    question_at: Option<u64>,
     history: Vec<Message>,
     images: Vec<PathBuf>,
     raw_tools: Vec<Box<dyn Tool>>,
@@ -208,6 +211,7 @@ impl Agent {
         Self {
             system: None,
             question: None,
+            question_at: None,
             history: Vec::new(),
             images: Vec::new(),
             raw_tools: Vec::new(),
@@ -391,11 +395,13 @@ impl Agent {
         cancel: Cancel,
         hooks: Vec<Arc<dyn LoopHook>>,
         start: Vec<Message>,
+        question_at: Option<u64>,
     ) -> Self {
         self.run_id = Some(run_id);
         self.cancel = Some(cancel);
         self.hooks = sort_hooks(hooks);
         self.history = start;
+        self.question_at = question_at;
         self
     }
 
@@ -456,6 +462,7 @@ impl Agent {
         let Agent {
             system,
             question,
+            question_at,
             history,
             images,
             raw_tools,
@@ -521,6 +528,7 @@ impl Agent {
         let cfg = RunCfg {
             system,
             question,
+            question_at,
             history,
             images,
             model,
@@ -544,6 +552,8 @@ impl Agent {
 struct RunCfg {
     system: Option<String>,
     question: Option<String>,
+    /// 首问的产生时刻，见 `Agent::question_at`。
+    question_at: Option<u64>,
     history: Vec<Message>,
     images: Vec<PathBuf>,
     model: String,
@@ -575,7 +585,10 @@ fn emit_with(on_event: &Option<EventFn>, event: impl FnOnce() -> Event) {
 ///
 /// 上下文只允许尾部追加，因此这是内核唯一的写入入口：任何绕过它的
 /// `push` 都会让宿主漏掉一条持久化记录。
-fn append_message(on_event: &Option<EventFn>, messages: &mut Vec<Message>, msg: Message) {
+fn append_message(on_event: &Option<EventFn>, messages: &mut Vec<Message>, mut msg: Message) {
+    // 时刻在这里打：这是本次运行新产生的消息落进上下文的**唯一收口**，
+    // 「起点历史」自带的时间（从档案读回）已经非空，`stamp` 不会覆盖它。
+    msg.stamp(crate::now_ms());
     emit_with(on_event, || Event::MessageAppended(Arc::new(msg.clone())));
     messages.push(msg);
 }
@@ -1358,7 +1371,9 @@ async fn build_messages(cfg: &RunCfg) -> Result<Vec<Message>, Error> {
     messages.extend(cfg.history.iter().cloned());
     let asked = cfg.question.as_ref().map(|_| messages.len());
     if let Some(question) = &cfg.question {
-        messages.push(Message::user(question.clone()));
+        // 首问的时刻由会话给定（与会话消息线上那条同刻）；直连调用没有会话，现取。
+        let at = cfg.question_at.unwrap_or_else(crate::now_ms);
+        messages.push(Message::user(question.clone()).stamped(at));
     }
     if !cfg.images.is_empty() {
         let mut parts = Vec::with_capacity(cfg.images.len());
@@ -1370,7 +1385,7 @@ async fn build_messages(cfg: &RunCfg) -> Result<Vec<Message>, Error> {
         // 那会把图片归给上一次追问。
         match asked {
             Some(i) if i == messages.len() - 1 => messages[i].content.extend(parts),
-            _ => messages.push(Message::images(parts)),
+            _ => messages.push(Message::images(parts).stamped(crate::now_ms())),
         }
     }
     // 档案态图片（`Part::ImageFile`）在这里读回内联：整条历史每轮都要发出去，
@@ -2506,6 +2521,7 @@ mod tests {
                 tool_call_id: None,
                 refusal: None,
                 source: None,
+                at: None,
             },
         ];
         Agent::ask("当前问题")
@@ -2561,6 +2577,7 @@ mod tests {
                 tool_call_id: None,
                 refusal: None,
                 source: None,
+                at: None,
             },
         ];
         Agent::resume(history)
@@ -2629,6 +2646,7 @@ mod tests {
             tool_call_id: None,
             refusal: None,
             source: None,
+            at: None,
         }
     }
 
@@ -4364,6 +4382,7 @@ mod tests {
                 tool_call_id: None,
                 refusal: None,
                 source: None,
+                at: None,
             },
             Message::tool("c1", "文本"),
             Message::images(vec![Part::Image {

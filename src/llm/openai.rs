@@ -706,6 +706,17 @@ mod tests {
     }
 
     #[test]
+    fn wall_clock_never_reaches_the_wire() {
+        // `at` 是档案/界面事实，不是线格式字段：真发出去 OpenAI 兼容端点会因未知键拒收。
+        let msg = Message::user("你好").stamped(1_798_000_000_123);
+        assert!(msg.at.is_some(), "构造后应带时刻");
+        let wire = to_wire_message(&msg, false);
+        let json = serde_json::to_string(&wire).unwrap();
+        assert!(!json.contains("at"), "线格式不得带时刻：{json}");
+        assert!(!json.contains("1798000000123"), "线格式不得带时刻：{json}");
+    }
+
+    #[test]
     fn empty_content_is_emitted_for_strict_roles() {
         let bare_tool = Message {
             role: Role::Tool,
@@ -716,6 +727,7 @@ mod tests {
 
             refusal: None,
             source: None,
+            at: None,
         };
         let bare_user = Message {
             role: Role::User,
@@ -726,6 +738,7 @@ mod tests {
 
             refusal: None,
             source: None,
+            at: None,
         };
         let silent_assistant = Message {
             role: Role::Assistant,
@@ -740,6 +753,7 @@ mod tests {
 
             refusal: None,
             source: None,
+            at: None,
         };
         let req = ChatRequest {
             model: "m".into(),
@@ -788,6 +802,7 @@ mod tests {
 
                     refusal: None,
                     source: None,
+                    at: None,
                 },
                 Message::tool("call_1", "ok"),
             ],
@@ -1182,6 +1197,7 @@ mod tests {
                 tool_call_id: None,
                 refusal: None,
                 source: None,
+                at: None,
             }],
             tools: vec![],
             temperature: 0.0,
@@ -1218,6 +1234,7 @@ mod tests {
                 tool_call_id: None,
                 refusal: None,
                 source: None,
+                at: None,
             }],
             tools: vec![],
             temperature: 0.0,

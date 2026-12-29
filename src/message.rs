@@ -296,6 +296,14 @@ pub struct Message {
     /// 同一句「这是那张图」，用户附的和工具读的，界面上不该长得一样。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Arc<str>>,
+    /// 这条消息产生的时刻（Unix 毫秒）。**不进线格式**——线格式由 `WireMessage` 独占
+    /// 映射（见 `llm/openai.rs`），多一个键就会被 OpenAI 兼容端点拒。
+    ///
+    /// 它带来三件原本算不出来的事：一条消息什么时候说的（界面显示时间）、一次 run 的墙钟
+    /// （首条到末条）、每次工具执行多久（`tool_calls` 那条 assistant 到配对的 `role=tool`
+    /// 之间的差）。`Turn.duration` 只量模型调用，不含工具执行，两者互补而不是重复。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
 }
 
 /// 消息来源标记：工具读取的图片附件。
@@ -312,6 +320,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             source: None,
+            at: None,
         }
     }
 
@@ -325,6 +334,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             source: None,
+            at: None,
         }
     }
 
@@ -341,6 +351,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             source: None,
+            at: None,
         }
     }
 
@@ -354,6 +365,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_string()),
             source: None,
+            at: None,
         }
     }
 
@@ -370,6 +382,21 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             source: None,
+            at: None,
+        }
+    }
+
+    /// 打上时刻；**已有就不动**——起点历史自带的时间不该被本次运行覆盖。
+    #[must_use]
+    pub fn stamped(mut self, at_ms: u64) -> Self {
+        self.stamp(at_ms);
+        self
+    }
+
+    /// 就地补时刻，规则同 `stamped`。
+    pub fn stamp(&mut self, at_ms: u64) {
+        if self.at.is_none() {
+            self.at = Some(at_ms);
         }
     }
 
@@ -410,6 +437,7 @@ mod tests {
             tool_calls: Vec::new(),
             tool_call_id: None,
             source: None,
+            at: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(

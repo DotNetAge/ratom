@@ -1135,7 +1135,17 @@ async fn drive_inner(session: &mut dyn Session, agent: Agent) -> Result<Outcome,
     let mut agent = agent;
     // 宿主自己的订阅者不能因会话接管而丢失：两个 sink 同时挂上，提交先行。
     let host = agent.take_event();
-    let agent = agent.inject_run(run.clone(), cancel.clone(), hooks, start);
+    // 首问的时刻只取一次：会话消息线上那条与会话发给模型的起点里那条同刻，
+    // 否则同一句话在盘上和上下文里会有两个时间，界面与耗时都对不齐。
+    let asked_at = crate::now_ms();
+    let has_question = agent.question_value().is_some();
+    let agent = agent.inject_run(
+        run.clone(),
+        cancel.clone(),
+        hooks,
+        start,
+        has_question.then_some(asked_at),
+    );
     // 宿主附的图片在驱动器手里落成「档案态片段」（只带路径）：它要随首问一起
     // 被提交，否则回放时看不到当时那张图。请求侧仍由 `build_messages` 读文件内联，
     // 提交缓冲不参与发送，所以同一张图不会进上下文两遍。
@@ -1153,11 +1163,11 @@ async fn drive_inner(session: &mut dyn Session, agent: Agent) -> Result<Outcome,
     // 于是它与本轮其余消息同生共死——问人/出错的那轮照样被丢弃。
     let mut tracker = CommitTracker::new(run.clone(), lang, tail);
     if let Some(q) = agent.question_value() {
-        let mut msg = Message::user(q.to_string());
+        let mut msg = Message::user(q.to_string()).stamped(asked_at);
         msg.content.extend(image_parts);
         tracker.preload(msg);
     } else if !image_parts.is_empty() {
-        tracker.preload(Message::images(image_parts));
+        tracker.preload(Message::images(image_parts).stamped(asked_at));
     }
     let tracker = Arc::new(Mutex::new(tracker));
     let sink = {
