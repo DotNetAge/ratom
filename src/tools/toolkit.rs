@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::agent::Agent;
+use crate::message::ToolSpec;
+use crate::tool::Tool;
 
 use super::Bash;
 use super::ask_user::AskUserTool;
@@ -180,21 +182,14 @@ impl Toolkit {
         }
     }
 
-    /// 把工具注册到 `Agent` 并注入依赖，返回装配好的 `Agent`。
-    pub fn install(self, mut agent: Agent) -> Agent {
+    /// 这套装配器要装给模型的工具清单（顺序即注册顺序）。
+    ///
+    /// `install` 与 `specs` 共用这一份，保证「报给模型看到的定义」与「实际装上的」
+    /// 不会走两条路各说各话。
+    pub fn tools(&self) -> Vec<Box<dyn Tool>> {
         let root = self.workdir.root().to_path_buf();
         let limits = self.limits.clone();
-
-        // 依赖注入：固定用 Arc<dyn Trait> 键
-        if let Some(state) = &self.file_state {
-            agent = agent.value(Arc::clone(state));
-        }
-        if let Some(policy) = &self.policy {
-            agent = agent.value(Arc::clone(policy));
-        }
-        if let Some(tasks) = &self.tasks {
-            agent = agent.value(Arc::clone(tasks));
-        }
+        let mut out: Vec<Box<dyn Tool>> = Vec::new();
 
         // bash 始终注册（Toolkit 是 native 装配器）
         let mut bash = Bash::new()
@@ -206,24 +201,59 @@ impl Toolkit {
         if !self.bash_envs.is_empty() {
             bash = bash.with_env(self.bash_envs.clone());
         }
-        agent = agent.tool(bash);
+        out.push(Box::new(bash));
 
         // 文件类：Minimal = read/write/edit；Standard/Full 再加 ls/grep/glob
-        agent = agent
-            .tool(ReadTool::new(&root).with_limits(limits.clone()))
-            .tool(WriteTool::new(&root).with_limits(limits.clone()))
-            .tool(EditTool::new(&root).with_limits(limits.clone()));
+        out.push(Box::new(ReadTool::new(&root).with_limits(limits.clone())));
+        out.push(Box::new(WriteTool::new(&root).with_limits(limits.clone())));
+        out.push(Box::new(EditTool::new(&root).with_limits(limits.clone())));
         if self.preset != Preset::Minimal {
-            agent = agent
-                .tool(LsTool::new(&root).with_limits(limits.clone()))
-                .tool(GrepTool::new(&root).with_limits(limits.clone()))
-                .tool(GlobTool::new(&root).with_limits(limits.clone()));
+            out.push(Box::new(LsTool::new(&root).with_limits(limits.clone())));
+            out.push(Box::new(GrepTool::new(&root).with_limits(limits.clone())));
+            out.push(Box::new(GlobTool::new(&root).with_limits(limits.clone())));
         }
         if self.preset == Preset::Full {
-            agent = self.task_tools(agent).tool(AskUserTool::new());
+            out.push(Box::new(TaskWriteTool::new()));
+            out.push(Box::new(TaskListTool::new()));
+            out.push(Box::new(AskUserTool::new()));
             if let Some(registry) = self.resolve_skills(&root) {
-                agent = agent.tool(crate::skill::SkillTool::new(registry));
+                out.push(Box::new(crate::skill::SkillTool::new(registry)));
             }
+        }
+        out
+    }
+
+    /// 工具定义（名称 + 说明 + 参数 schema），供宿主统计「工具定义占多少上下文」。
+    ///
+    /// 不含宿主自己补的工具（`subagent`、宿主自造工具）：那些由宿主机上去，也在宿主手里。
+    pub fn specs(&self, lang: crate::Lang) -> Vec<ToolSpec> {
+        let mut specs: Vec<ToolSpec> = self
+            .tools()
+            .iter()
+            .map(|t| ToolSpec {
+                name: t.name().to_string(),
+                description: t.description(lang).to_string(),
+                parameters: t.parameters(lang),
+            })
+            .collect();
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        specs
+    }
+
+    /// 把工具注册到 `Agent` 并注入依赖，返回装配好的 `Agent`。
+    pub fn install(self, mut agent: Agent) -> Agent {
+        // 依赖注入：固定用 Arc<dyn Trait> 键
+        if let Some(state) = &self.file_state {
+            agent = agent.value(Arc::clone(state));
+        }
+        if let Some(policy) = &self.policy {
+            agent = agent.value(Arc::clone(policy));
+        }
+        if let Some(tasks) = &self.tasks {
+            agent = agent.value(Arc::clone(tasks));
+        }
+        for tool in self.tools() {
+            agent = agent.tool_boxed(tool);
         }
         agent
     }

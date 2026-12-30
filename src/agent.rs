@@ -251,6 +251,14 @@ impl Agent {
         self
     }
 
+    /// 注册已装箱的工具；供装配器批量登记时用（`impl Tool for Box<dyn Tool>` 不存在，
+    /// 装配器手里是 `Vec<Box<dyn Tool>>`，需要一个不过 `impl Tool` 的入口）。
+    #[must_use]
+    pub fn tool_boxed(mut self, tool: Box<dyn Tool>) -> Self {
+        self.raw_tools.push(tool);
+        self
+    }
+
     /// 附加图片输入（本地文件路径）；可重复调用，run 时读取并附到最后一条历史消息。
     #[must_use]
     pub fn image(mut self, path: impl Into<PathBuf>) -> Self {
