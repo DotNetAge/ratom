@@ -1,21 +1,28 @@
-//! 账本、看护、收割三处共用的说法与截断：同一件事只准一种讲法。
+//! 账本、看护、收割三处共用的说法与截断：同一件事只准一种讲法，中英各一份。
+
+use ratom::Lang;
 
 use crate::host::ChildFacts;
 
 /// 子会话状态的人话。
-pub fn state_words(state: &str) -> String {
-    match state {
-        "stopped" => "已收尾".to_string(),
-        "failed" => "失败了".to_string(),
-        "cancelled" => "被掐断了".to_string(),
-        "queued" => "还在起跑队列里".to_string(),
-        "idle" | "running" => "还在跑".to_string(),
-        other => other.to_string(),
+pub fn state_words(state: &str, lang: Lang) -> String {
+    match (state, lang) {
+        ("stopped", Lang::Zh) => "已收尾".to_string(),
+        ("stopped", Lang::En) => "finished".to_string(),
+        ("failed", Lang::Zh) => "失败了".to_string(),
+        ("failed", Lang::En) => "failed".to_string(),
+        ("cancelled", Lang::Zh) => "被掐断了".to_string(),
+        ("cancelled", Lang::En) => "was cut off".to_string(),
+        ("queued", Lang::Zh) => "还在起跑队列里".to_string(),
+        ("queued", Lang::En) => "still queued for a run slot".to_string(),
+        ("idle" | "running", Lang::Zh) => "还在跑".to_string(),
+        ("idle" | "running", Lang::En) => "still running".to_string(),
+        (other, _) => other.to_string(),
     }
 }
 
-pub fn state_label(facts: &ChildFacts) -> String {
-    state_words(&facts.state)
+pub fn state_label(facts: &ChildFacts, lang: Lang) -> String {
+    state_words(&facts.state, lang)
 }
 
 /// 把一段正文缩进成列表项下面的块：多行也留在同一个任务项里，不要散成好几条。
@@ -39,21 +46,22 @@ pub fn push_quote(out: &mut String, text: &str) {
 pub const WATCH_ANSWER_CHARS: usize = 1500;
 
 /// 一条结论进自述前先掐一遍：留头、说明还有多少字、点明全文的取法。
-pub fn answer_preview(text: &str) -> String {
+pub fn answer_preview(text: &str, lang: Lang) -> String {
     let text = text.trim();
     let count = text.chars().count();
     if count <= WATCH_ANSWER_CHARS {
         return text.to_string();
     }
     let head: String = text.chars().take(WATCH_ANSWER_CHARS).collect();
-    format!(
-        "{head}\n…（后面还有 {} 字，全文用 `collect_result` 看）",
-        count - WATCH_ANSWER_CHARS
-    )
+    let rest = count - WATCH_ANSWER_CHARS;
+    match lang {
+        Lang::Zh => format!("{head}\n…（后面还有 {rest} 字，全文用 `collect_result` 看）"),
+        Lang::En => format!("{head}\n…({rest} more chars; use `collect_result` for the full text)"),
+    }
 }
 
 /// 工具结果里的正文上限：单条子会话最多带这么多字，超了头尾保留。
-pub fn trim_for_tool(text: &str) -> String {
+pub fn trim_for_tool(text: &str, lang: Lang) -> String {
     const MAX: usize = 8000;
     let count = text.chars().count();
     if count <= MAX {
@@ -61,7 +69,11 @@ pub fn trim_for_tool(text: &str) -> String {
     }
     let head: String = text.chars().take(MAX * 2 / 3).collect();
     let tail: String = text.chars().skip(count - MAX / 3).collect::<String>();
-    format!("{head}\n\n…（中间省略 {} 字）…\n\n{tail}", count - MAX)
+    let cut = count - MAX;
+    match lang {
+        Lang::Zh => format!("{head}\n\n…（中间省略 {cut} 字）…\n\n{tail}"),
+        Lang::En => format!("{head}\n\n…({cut} chars elided)…\n\n{tail}"),
+    }
 }
 
 #[cfg(test)]
@@ -70,13 +82,19 @@ mod tests {
 
     #[test]
     fn answer_preview_is_bounded_and_points_at_the_full_text() {
-        assert_eq!(answer_preview("  结论：42\n"), "结论：42");
+        assert_eq!(answer_preview("  结论：42\n", Lang::Zh), "结论：42");
         let long = "头".repeat(WATCH_ANSWER_CHARS) + &"尾".repeat(200);
-        let cut = answer_preview(&long);
+        let cut = answer_preview(&long, Lang::Zh);
         assert!(cut.starts_with('头'), "先留头");
         assert!(cut.contains("全文用 `collect_result` 看"), "{cut}");
         // 摘要加上那句提示，仍然远小于「十条子会话塞满窗口」的量级。
         assert!(cut.chars().count() < WATCH_ANSWER_CHARS + 40, "{cut}");
+        // 英文会话拿到的是英文提示，不是中文。
+        let en = answer_preview(&long, Lang::En);
+        assert!(
+            en.contains("collect_result") && !en.contains("全文"),
+            "{en}"
+        );
     }
 
     /// 多行结论要留在同一个任务项里：每行都缩进，末尾不留空行（后面还要拼下一项）。
@@ -90,9 +108,13 @@ mod tests {
     #[test]
     fn trim_for_tool_keeps_head_and_tail() {
         let long = "头".repeat(9000) + &"尾".repeat(9000);
-        let trimmed = trim_for_tool(&long);
+        let trimmed = trim_for_tool(&long, Lang::Zh);
         assert!(trimmed.chars().count() < 9000, "必须真的短下来");
         assert!(trimmed.contains("中间省略"), "{trimmed}");
-        assert_eq!(trim_for_tool("短"), "短");
+        assert!(
+            !trim_for_tool(&long, Lang::En).contains("省略"),
+            "英文会话不该看到中文提示"
+        );
+        assert_eq!(trim_for_tool("短", Lang::Zh), "短");
     }
 }

@@ -168,7 +168,11 @@ fn close_params(lang: Lang) -> Value {
 ///
 /// 同一宿主只装本包或 `ratom-dispatchers` 之一：两套编排的终局语义与名额模型互斥，
 /// 运行期不能切。
-pub fn install(agent: ratom::Agent, host: Weak<dyn AgentHost>, parent: impl Into<String>) -> ratom::Agent {
+pub fn install(
+    agent: ratom::Agent,
+    host: Weak<dyn AgentHost>,
+    parent: impl Into<String>,
+) -> ratom::Agent {
     let parent = parent.into();
     let roster = Roster::new();
     agent
@@ -223,7 +227,8 @@ impl Tool for SpawnTool {
     }
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let (tasks, fork_turns) = parse_spawn(args)?;
+        let lang = cx.lang();
+        let (tasks, fork_turns) = parse_spawn(args, lang)?;
         let lang = cx.lang();
         let Some(host) = self.host.upgrade() else {
             return Ok(ToolResult::text(match lang {
@@ -268,20 +273,30 @@ impl Tool for SpawnTool {
     }
 }
 
-fn parse_spawn(args: Value) -> Result<(Vec<ratom::DelegatedTask>, u32), ArgsError> {
+fn parse_spawn(args: Value, lang: Lang) -> Result<(Vec<ratom::DelegatedTask>, u32), ArgsError> {
     let Some(arr) = args.get("tasks").and_then(Value::as_array) else {
-        return Err(ArgsError(
-            "tasks 必须是一个非空数组：每条至少给 id 与 prompt。".to_string(),
-        ));
+        return Err(ArgsError(match lang {
+            Lang::Zh => "tasks 必须是一个非空数组：每条至少给 id 与 prompt。".to_string(),
+            Lang::En => "tasks must be a non-empty array; every item needs at least id and prompt."
+                .to_string(),
+        }));
     };
     if arr.is_empty() {
-        return Err(ArgsError("tasks 是空的：至少派一条。".to_string()));
+        return Err(ArgsError(match lang {
+            Lang::Zh => "tasks 是空的：至少派一条。".to_string(),
+            Lang::En => "tasks is empty: delegate at least one.".to_string(),
+        }));
     }
     if arr.len() > MAX_TASKS {
-        return Err(ArgsError(format!(
-            "一次最多起 {MAX_TASKS} 条子会话，这次给了 {} 条——拆成两次调用，或交给子会话再分。",
-            arr.len()
-        )));
+        let n = arr.len();
+        return Err(ArgsError(match lang {
+            Lang::Zh => format!(
+                "一次最多起 {MAX_TASKS} 条子会话，这次给了 {n} 条——拆成两次调用，或交给子会话再分。"
+            ),
+            Lang::En => format!(
+                "At most {MAX_TASKS} child sessions per call; this one carried {n} — split it, or let a child fan out further."
+            ),
+        }));
     }
     let fork_turns = args
         .get("fork_turns")
@@ -303,14 +318,23 @@ fn parse_spawn(args: Value) -> Result<(Vec<ratom::DelegatedTask>, u32), ArgsErro
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| ArgsError(format!("第 {} 条任务（`{id}`）没有 prompt。", i + 1)))?;
+            .ok_or_else(|| {
+                ArgsError(match lang {
+                    Lang::Zh => format!("第 {} 条任务（`{id}`）没有 prompt。", i + 1),
+                    Lang::En => format!("Task {} (`{id}`) has no prompt.", i + 1),
+                })
+            })?;
         let preset = item
             .get("preset")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let budget = item.get("budget").and_then(Value::as_u64);
+        // schema 下限是 1：0 当「没给」，不把它当成「一轮也不许跑」。
+        let budget = item
+            .get("budget")
+            .and_then(Value::as_u64)
+            .filter(|b| *b > 0);
         tasks.push(ratom::DelegatedTask {
             id,
             prompt: prompt.to_string(),
@@ -350,8 +374,8 @@ impl Tool for WaitTool {
     }
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let (timeout, handles) = parse_wait(args, &self.roster)?;
         let lang = cx.lang();
+        let (timeout, handles) = parse_wait(args, &self.roster, lang)?;
         if handles.is_empty() {
             return Ok(ToolResult::text(report::roster_is_empty(lang)));
         }
@@ -369,7 +393,8 @@ impl Tool for WaitTool {
             if cx.is_cancelled() {
                 return Ok(ToolResult::text(match lang {
                     Lang::Zh => "这一轮被取消了，子会话的结果我没等到。".to_string(),
-                    Lang::En => "This turn was cancelled, so I never received the child results.".to_string(),
+                    Lang::En => "This turn was cancelled, so I never received the child results."
+                        .to_string(),
                 }));
             }
             let now = Instant::now();
@@ -408,23 +433,40 @@ impl Tool for WaitTool {
     }
 }
 
-fn parse_wait(args: Value, roster: &Roster) -> Result<(Duration, Vec<AgentHandle>), ArgsError> {
+fn parse_wait(
+    args: Value,
+    roster: &Roster,
+    lang: Lang,
+) -> Result<(Duration, Vec<AgentHandle>), ArgsError> {
     let Some(ms) = args.get("timeout_ms").and_then(Value::as_u64) else {
-        return Err(ArgsError(format!(
-            "wait_agent 必须给 timeout_ms（{MIN_WAIT_MS}–{MAX_WAIT_MS} 毫秒）：等，但一定有个点。"
-        )));
+        return Err(ArgsError(match lang {
+            Lang::Zh => format!(
+                "wait_agent 必须给 timeout_ms（{MIN_WAIT_MS}–{MAX_WAIT_MS} 毫秒）：等，但一定有个点。"
+            ),
+            Lang::En => format!(
+                "wait_agent requires timeout_ms ({MIN_WAIT_MS}–{MAX_WAIT_MS} ms): wait, but always with a deadline."
+            ),
+        }));
     };
     if !(MIN_WAIT_MS..=MAX_WAIT_MS).contains(&ms) {
-        return Err(ArgsError(format!(
-            "timeout_ms 给的是 {ms}，超出 {MIN_WAIT_MS}–{MAX_WAIT_MS} 毫秒的范围。"
-        )));
+        return Err(ArgsError(match lang {
+            Lang::Zh => {
+                format!("timeout_ms 给的是 {ms}，超出 {MIN_WAIT_MS}–{MAX_WAIT_MS} 毫秒的范围。")
+            }
+            Lang::En => {
+                format!("timeout_ms was {ms}, outside the {MIN_WAIT_MS}–{MAX_WAIT_MS} ms range.")
+            }
+        }));
     }
     let handles = match args.get("handles").and_then(Value::as_array) {
         Some(arr) if !arr.is_empty() => {
             let mut list: Vec<AgentHandle> = Vec::with_capacity(arr.len());
             for item in arr {
                 let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                    return Err(ArgsError("handles 里有一项不是字符串。".to_string()));
+                    return Err(ArgsError(match lang {
+                        Lang::Zh => "handles 里有一项不是字符串。".to_string(),
+                        Lang::En => "One entry in handles is not a non-empty string.".to_string(),
+                    }));
                 };
                 let handle = AgentHandle::new(id);
                 if !list.contains(&handle) {
@@ -466,18 +508,30 @@ impl Tool for SendTool {
     }
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let handle = args
-            .get("handle")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ArgsError("send_input 必须给 handle：递给哪条子会话。".to_string()))?;
+        let lang = cx.lang();
+        let handle =
+            args.get("handle")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ArgsError(match lang {
+                        Lang::Zh => "send_input 必须给 handle：递给哪条子会话。".to_string(),
+                        Lang::En => "send_input requires handle: which child session to talk to."
+                            .to_string(),
+                    })
+                })?;
         let input = args
             .get("input")
             .and_then(Value::as_str)
-            .ok_or_else(|| ArgsError("send_input 必须给 input：要说什么。".to_string()))?;
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                ArgsError(match lang {
+                    Lang::Zh => "send_input 必须给非空的 input：要说什么。".to_string(),
+                    Lang::En => "send_input requires a non-empty input: what to say.".to_string(),
+                })
+            })?;
         let handle = AgentHandle::new(handle);
-        let lang = cx.lang();
         let Some(host) = self.host.upgrade() else {
             return Ok(ToolResult::text(match lang {
                 Lang::Zh => "宿主已经释放，话递不进去。".to_string(),
@@ -584,32 +638,42 @@ mod tests {
 
     #[test]
     fn parse_spawn_rejects_empty_and_over_limit() {
-        assert!(parse_spawn(json!({"tasks": []})).is_err());
-        assert!(parse_spawn(json!({})).is_err());
+        assert!(parse_spawn(json!({"tasks": []}), Lang::Zh).is_err());
+        assert!(parse_spawn(json!({}), Lang::Zh).is_err());
         let many: Vec<Value> = (0..=MAX_TASKS)
             .map(|i| json!({"id": format!("t{i}"), "prompt": "x"}))
             .collect();
-        let err = parse_spawn(json!({"tasks": many})).unwrap_err();
+        let err = parse_spawn(json!({"tasks": many}), Lang::Zh).unwrap_err();
         assert!(err.0.contains("最多"), "{}", err.0);
+        // 英文会话拿到英文提示，不是中文。
+        let en = parse_spawn(json!({"tasks": many}), Lang::En).unwrap_err();
+        assert!(en.0.contains("At most"), "{}", en.0);
     }
 
     #[test]
     fn parse_spawn_fills_defaults_and_reads_fork_turns() {
-        let (tasks, fork) = parse_spawn(json!({
-            "tasks": [{"prompt": "干这件事"}, {"id": " b ", "prompt": "再干一件", "budget": 3}],
-            "fork_turns": 2
-        }))
+        let (tasks, fork) = parse_spawn(
+            json!({
+                "tasks": [{"prompt": "干这件事"}, {"id": " b ", "prompt": "再干一件", "budget": 3}],
+                "fork_turns": 2
+            }),
+            Lang::Zh,
+        )
         .unwrap();
         assert_eq!(fork, 2);
         assert_eq!(tasks[0].id, "t1");
         assert_eq!(tasks[0].prompt, "干这件事");
         assert_eq!(tasks[1].id, "b");
         assert_eq!(tasks[1].budget, Some(3));
+        // budget 0 当「没给」：不把一条子会话按 0 轮预算掐死。
+        let (zero, _) =
+            parse_spawn(json!({"tasks": [{"prompt": "x", "budget": 0}]}), Lang::Zh).unwrap();
+        assert_eq!(zero[0].budget, None);
     }
 
     #[test]
     fn parse_spawn_requires_prompt() {
-        let err = parse_spawn(json!({"tasks": [{"id": "a"}]})).unwrap_err();
+        let err = parse_spawn(json!({"tasks": [{"id": "a"}]}), Lang::Zh).unwrap_err();
         assert!(err.0.contains("prompt"), "{}", err.0);
     }
 
@@ -617,10 +681,11 @@ mod tests {
     fn parse_wait_requires_timeout_in_range() {
         let roster = Roster::new();
         roster.remember(AgentHandle::new("h1"));
-        assert!(parse_wait(json!({}), &roster).is_err());
-        assert!(parse_wait(json!({"timeout_ms": 10}), &roster).is_err());
-        assert!(parse_wait(json!({"timeout_ms": MAX_WAIT_MS + 1}), &roster).is_err());
-        let (timeout, handles) = parse_wait(json!({"timeout_ms": 5000}), &roster).unwrap();
+        assert!(parse_wait(json!({}), &roster, Lang::Zh).is_err());
+        assert!(parse_wait(json!({"timeout_ms": 10}), &roster, Lang::Zh).is_err());
+        assert!(parse_wait(json!({"timeout_ms": MAX_WAIT_MS + 1}), &roster, Lang::Zh).is_err());
+        let (timeout, handles) =
+            parse_wait(json!({"timeout_ms": 5000}), &roster, Lang::Zh).unwrap();
         assert_eq!(timeout, Duration::from_millis(5000));
         assert_eq!(handles, vec![AgentHandle::new("h1")]);
     }
@@ -629,9 +694,12 @@ mod tests {
     fn parse_wait_uses_explicit_handles_when_given() {
         let roster = Roster::new();
         roster.remember(AgentHandle::new("h1"));
-        let (_, handles) =
-            parse_wait(json!({"timeout_ms": 2000, "handles": ["h2", "h2", " h3 "]}), &roster)
-                .unwrap();
+        let (_, handles) = parse_wait(
+            json!({"timeout_ms": 2000, "handles": ["h2", "h2", " h3 "]}),
+            &roster,
+            Lang::Zh,
+        )
+        .unwrap();
         assert_eq!(
             handles,
             vec![AgentHandle::new("h2"), AgentHandle::new("h3")]

@@ -16,9 +16,9 @@ use async_trait::async_trait;
 use futures::stream;
 use ratom::ToolCallDelta;
 use ratom::{
-    Agent, BoxError, ChatRequest, Chunk, DelegateRequest, DelegatedTask, FileSessionStore, Identity,
-    Llm, LlmError, LlmStream, MemorySession, Message, RefMode, RefNode, RefStatus, RunCx, Session,
-    SessionId, Tool, ToolResult, TurnStart, Usage, WindowState,
+    Agent, BoxError, ChatRequest, Chunk, DelegateRequest, DelegatedTask, FileSessionStore,
+    Identity, Llm, LlmError, LlmStream, MemorySession, Message, RefMode, RefNode, RefStatus, RunCx,
+    Session, SessionId, Tool, ToolResult, TurnStart, Usage, WindowState,
 };
 use serde_json::json;
 
@@ -473,13 +473,11 @@ impl Tool for DelegateStub {
         true
     }
 
-    async fn execute(
-        &self,
-        _cx: &RunCx,
-        args: serde_json::Value,
-    ) -> Result<ToolResult, BoxError> {
+    async fn execute(&self, _cx: &RunCx, args: serde_json::Value) -> Result<ToolResult, BoxError> {
         let tasks: Vec<DelegatedTask> = serde_json::from_value(
-            args.get("tasks").cloned().unwrap_or(serde_json::Value::Null),
+            args.get("tasks")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
         )?;
         Ok(ToolResult::delegate(DelegateRequest::new(tasks)))
     }
@@ -562,11 +560,7 @@ async fn delegation_fulfilled_by_child_sessions_then_resumes() -> Result<(), Box
         vec![Chunk::Content("两件事都问清了".into()), done("stop")],
     ]);
     let out = parent
-        .run(
-            Agent::ask("分头去问")
-                .tool(DelegateStub)
-                .llm(lead.clone()),
-        )
+        .run(Agent::ask("分头去问").tool(DelegateStub).llm(lead.clone()))
         .await?;
 
     // 兑现的输入只有这张单据：任务清单与 call_id

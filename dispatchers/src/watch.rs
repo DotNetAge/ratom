@@ -7,6 +7,8 @@
 //! 为什么不用「谁等谁」：父子之间没有进程关系，也没有反向引用——会话不知道谁在看它，
 //! 看护只认账本与状态。子会话跑完不会「回来」找父会话，是宿主把它捞回来。
 
+use ratom::Lang;
+
 use crate::host::{DispatchHost, Wake};
 use crate::ledger;
 use crate::text::{answer_preview, push_quote, state_words};
@@ -14,7 +16,7 @@ use crate::text::{answer_preview, push_quote, state_words};
 /// 看一眼 `sid` 这条会话的账本；该通知就通知，该叫回来就叫回来。
 ///
 /// 并发安全由宿主保证：同一批子会话同时落定时，父会话只能被捞一次。
-pub async fn watch(host: &dyn DispatchHost, sid: &str) {
+pub async fn watch(host: &dyn DispatchHost, sid: &str, lang: Lang) {
     // 我是子会话 → 看我的父；我是父会话（顶层）→ 看我自己那一摊。
     let Some(parent) = host.parent_of(sid).await else {
         return;
@@ -51,7 +53,10 @@ pub async fn watch(host: &dyn DispatchHost, sid: &str) {
             continue;
         }
         let Some(csid) = row.session.clone() else {
-            lines.push(format!("- `{}` 那条没派出去（{}）", row.task_id, row.state));
+            lines.push(match lang {
+                Lang::Zh => format!("- `{}` 那条没派出去（{}）", row.task_id, row.state),
+                Lang::En => format!("- `{}` never started ({})", row.task_id, row.state),
+            });
             fresh.push(i);
             continue;
         };
@@ -59,25 +64,39 @@ pub async fn watch(host: &dyn DispatchHost, sid: &str) {
         if let Some(f) = &facts {
             row.state = f.state.clone();
         }
-        let mut line = format!(
-            "- `{}` 那条（会话 `{}`）{}",
-            row.task_id,
-            csid,
-            state_words(&row.state)
-        );
+        let mut line = match lang {
+            Lang::Zh => format!(
+                "- `{}` 那条（会话 `{}`）{}",
+                row.task_id,
+                csid,
+                state_words(&row.state, lang)
+            ),
+            Lang::En => format!(
+                "- `{}` (session `{}`) {}",
+                row.task_id,
+                csid,
+                state_words(&row.state, lang)
+            ),
+        };
         // 结论随这句话一起带回来：结论本来就在手上（`child_facts` 顺手就取到了），
         // 此刻不塞就得让父会话为一句话再跑一轮工具。停在问句上的子会话没有结论，
         // 带的是那个问题——父会话（或人）得先看见它才知道怎么回。
         if let Some(q) = facts.as_ref().and_then(|f| f.question.as_deref()) {
-            line.push_str("，它停在一个问题上，得我回去看一眼：\n");
+            line.push_str(match lang {
+                Lang::Zh => "，它停在一个问题上，得我回去看一眼：\n",
+                Lang::En => ", and it is stuck on a question I have to look at:\n",
+            });
             push_quote(&mut line, q);
         } else if let Some(a) = facts
             .as_ref()
             .and_then(|f| f.answer.as_deref())
             .filter(|a| !a.trim().is_empty())
         {
-            line.push_str("，它是这么说的：\n");
-            push_quote(&mut line, &answer_preview(a));
+            line.push_str(match lang {
+                Lang::Zh => "，它是这么说的：\n",
+                Lang::En => ", and this is what it said:\n",
+            });
+            push_quote(&mut line, &answer_preview(a, lang));
         }
         lines.push(line);
         fresh.push(i);
@@ -87,14 +106,25 @@ pub async fn watch(host: &dyn DispatchHost, sid: &str) {
     }
     // 这段以**模型自己的口吻**写成（第一人称、无任何「宿主/系统/通知」字样）：
     // 它落在历史里就是模型说过的一句话，模型下次读到不会觉得「外面有人插手」。
-    let text = format!(
-        "我派出去的那 {} 个子会话好像都跑完了：\n{}\n\n\
-         它们的中间过程我这里没有，能拿到的结论已经摆在上面了。手上的事直接往下推；\
-         哪条我想再细看——要它完整的长结论、要它挂着的那个问题，用 `collect_result` \
-         按 `task_ids` 或 `session_ids` 点开就行。",
-        lines.len(),
-        lines.join("\n")
-    );
+    let text = match lang {
+        Lang::Zh => format!(
+            "我派出去的那 {} 个子会话好像都跑完了：\n{}\n\n\
+             它们的中间过程我这里没有，能拿到的结论已经摆在上面了。手上的事直接往下推；\
+             哪条我想再细看——要它完整的长结论、要它挂着的那个问题，用 `collect_result` \
+             按 `task_ids` 或 `session_ids` 点开就行。",
+            lines.len(),
+            lines.join("\n")
+        ),
+        Lang::En => format!(
+            "The {} child sessions I delegated to all seem to have finished:\n{}\n\n\
+             I do not have their intermediate steps; whatever conclusions were available are above. \
+             Carry straight on with what I am doing; if I want a closer look at one — its full long \
+             conclusion or the question it is stuck on — open it with `collect_result` by `task_ids` \
+             or `session_ids`.",
+            lines.len(),
+            lines.join("\n")
+        ),
+    };
 
     // 先写信、再落账：写不进去（会话又被别的请求抢走、或正好在起跑）就什么都不改，
     // 下一次收尾再来看。反过来先标 `notified` 会永久丢掉这次通知。

@@ -1,7 +1,8 @@
 //! Ask 型子代理编排：父会话在本轮里等齐 worker，汇总成一条 `tool_result` 继续。
 //!
-//! 适用面（选它之前先确认）：单前台宿主、没有全局名额墙（或允许等待期间让位）、
-//! 子任务结论必须回到同一轮才能继续。细节见仓库内 `docs/DESIGN-SUBAGENT.md`。
+//! 适用面（选它之前先确认三条）：单前台宿主；没有全局名额墙，或允许父会话在等待期间让位；
+//! 子任务结论**必须**回到同一轮才能继续。三条里只要有一条指向另一侧，就该用姊妹包
+//! `ratom-dispatchers`（派单即回执、结论事后由看护带回）。
 //!
 //! 工具面四件，一个动词一件：`spawn_agent`（起、拿句柄）、`wait_agent`（在本轮里等，
 //! 必须给 `timeout_ms`）、`send_input`（回它的问题/追加指令）、`close_agent`（收掉）。
@@ -225,7 +226,10 @@ mod tests {
         .await;
         assert!(text.contains("`甲` → 句柄 `h1`"), "{text}");
         assert!(text.contains("`乙` → 句柄 `h2`"), "{text}");
-        assert!(text.contains("wait_agent"), "回执要指出下一步怎么拿结论：{text}");
+        assert!(
+            text.contains("wait_agent"),
+            "回执要指出下一步怎么拿结论：{text}"
+        );
         assert_eq!(roster.len(), 2);
         let spawns = fake.state().spawns.clone();
         assert_eq!(spawns, vec![("甲".to_string(), 3), ("乙".to_string(), 3)]);

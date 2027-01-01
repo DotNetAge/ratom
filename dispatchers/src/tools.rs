@@ -24,7 +24,7 @@ fn subagent_desc(lang: Lang) -> &'static str {
     }
 }
 
-fn subagent_params() -> Value {
+fn subagent_params(lang: Lang) -> Value {
     json!({
         "type": "object",
         "properties": {
@@ -35,10 +35,10 @@ fn subagent_params() -> Value {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "id": {"type": "string", "description": "子任务标识，宿主用它命名子会话"},
-                        "prompt": {"type": "string", "description": "自足的任务描述，子会话看不到本会话上下文"},
-                        "preset": {"type": "string", "description": "工具集预设名，宿主可忽略"},
-                        "budget": {"type": "integer", "minimum": 1, "description": "轮数预算上限，宿主可忽略"}
+                        "id": {"type": "string", "description": match lang { Lang::Zh => "子任务标识，宿主用它命名子会话", Lang::En => "stable id for this piece of work; the host names the child session after it" }},
+                        "prompt": {"type": "string", "description": match lang { Lang::Zh => "自足的任务描述，子会话看不到本会话上下文", Lang::En => "self-contained task description; the child cannot see this conversation" }},
+                        "preset": {"type": "string", "description": match lang { Lang::Zh => "工具集预设名，宿主可忽略", Lang::En => "tool-set preset name; the host may ignore it" }},
+                        "budget": {"type": "integer", "minimum": 1, "description": match lang { Lang::Zh => "轮数预算上限，宿主可忽略", Lang::En => "turn budget ceiling; the host may ignore it" }}
                     },
                     "required": ["id", "prompt"]
                 }
@@ -53,7 +53,7 @@ pub fn subagent_spec(lang: Lang) -> ratom::ToolSpec {
     ratom::ToolSpec {
         name: "subagent".to_string(),
         description: subagent_desc(lang).to_string(),
-        parameters: subagent_params(),
+        parameters: subagent_params(lang),
     }
 }
 
@@ -98,8 +98,8 @@ impl Tool for SubagentTool {
         subagent_desc(lang)
     }
 
-    fn parameters(&self, _lang: Lang) -> Value {
-        subagent_params()
+    fn parameters(&self, lang: Lang) -> Value {
+        subagent_params(lang)
     }
 
     /// 派活只建会话：与同批其它工具没有共享资源，可以并行。
@@ -107,15 +107,19 @@ impl Tool for SubagentTool {
         true
     }
 
-    async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
+    async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
+        let lang = cx.lang();
         let tasks = parse_tasks(args)?;
         let Some(host) = self.host.upgrade() else {
-            return Ok(ToolResult::text(
-                "宿主已经释放，派不了活。把手上的事做完，或者把任务写下来。",
-            ));
+            return Ok(ToolResult::text(match lang {
+                Lang::Zh => "宿主已经释放，派不了活。把手上的事做完，或者把任务写下来。",
+                Lang::En => {
+                    "The host is gone, so nothing can be delegated. Finish what I have, or write the task down."
+                }
+            }));
         };
         Ok(ToolResult::text(
-            crate::dispatch::dispatch(host.as_ref(), &self.session, tasks).await,
+            crate::dispatch::dispatch(host.as_ref(), &self.session, tasks, lang).await,
         ))
     }
 }
@@ -181,6 +185,64 @@ fn parse_tasks(args: Value) -> Result<Vec<ratom::DelegatedTask>, TaskArgsError> 
     Ok(out)
 }
 
+const COLLECT_DESC_ZH: &str = "把已经派出去的子会话结果取回来（事后收割，不重跑）。\n\n\
+                 子会话全部跑完时，它们的结论摘要会自己回到我的上下文里，所以这不是必经的一步：\
+                 要长结论的全文、要它挂着的那个问题、要看还没落定的进度、或者想再取一次时才用。\
+                 调用即回执，不会阻塞：还在跑的子会话如实回报「还在跑」，稍后再收一次即可。\
+                 不传参数表示「把所有我派过、还没收过的子会话都收一遍」；也可以按\
+                 `task_ids`（派活时给的任务号）或 `session_ids`（子会话 id）挑。\n\n\
+                 子会话停在等我回话时，这里会回报它的问题；怎么代它回答由宿主决定（照宿主\
+                 自己给的会话操作来），回答之后再收一次就能拿到结果。";
+
+const COLLECT_DESC_EN: &str = "Harvest results from sessions I already delegated to (no re-run).\n\n\
+                 When every child has finished, their conclusions come back into my own context \
+                 on their own, so this is not a mandatory step: use it for the full text of a long \
+                 conclusion, for the question a child is stuck on, to check progress that has not \
+                 settled, or to fetch a fresh copy. The call returns a receipt immediately and \
+                 never blocks: a child that is still running is reported as such — collect again \
+                 later. With no arguments it harvests every child of this session not yet \
+                 collected; otherwise pick by `task_ids` (the id I gave when delegating) or \
+                 `session_ids`.\n\n\
+                 When a child is waiting for an answer, its question shows up here; how to answer \
+                 on its behalf is the host's business (follow the session operations the host \
+                 provides), then collect again to get the result.";
+
+fn collect_desc(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Zh => COLLECT_DESC_ZH,
+        Lang::En => COLLECT_DESC_EN,
+    }
+}
+
+/// `collect_result` 的工具定义。描述与参数都不依赖实例，所以上下文统计也能用同一份。
+pub fn collect_result_spec(lang: Lang) -> ratom::ToolSpec {
+    ratom::ToolSpec {
+        name: "collect_result".to_string(),
+        description: collect_desc(lang).to_string(),
+        parameters: collect_params(lang),
+    }
+}
+
+fn collect_params(lang: Lang) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "task_ids": {
+                "type": "array", "items": {"type": "string"},
+                "description": match lang { Lang::Zh => "派活时给的任务号；不传表示全部未收割的子会话", Lang::En => "task ids I used when delegating; omit for every unharvested child" }
+            },
+            "session_ids": {
+                "type": "array", "items": {"type": "string"},
+                "description": match lang { Lang::Zh => "子会话 id（宿主列会话时能看到父会话指向）", Lang::En => "child session ids (the host lists the parent pointer on them)" }
+            },
+            "wait": {
+                "type": "boolean",
+                "description": match lang { Lang::Zh => "true 表示等到落定再回（最长由宿主 timeout 限定）；缺省 false 只回执", Lang::En => "true waits until settled (bounded by the host timeout); default false returns a receipt only" }
+            }
+        }
+    })
+}
+
 /// 收割子会话结果：`collect_result`。
 ///
 /// 这条工具是**兜底入口**：子会话全部落定时，看护已经把结论摘要写进父会话历史。
@@ -208,58 +270,22 @@ impl Tool for CollectResultTool {
     }
 
     fn description(&self, lang: Lang) -> &str {
-        match lang {
-            Lang::Zh => {
-                "把已经派出去的子会话结果取回来（事后收割，不重跑）。\n\n\
-                 子会话全部跑完时，它们的结论摘要会自己回到我的上下文里，所以这不是必经的一步：\
-                 要长结论的全文、要它挂着的那个问题、要看还没落定的进度、或者想再取一次时才用。\
-                 调用即回执，不会阻塞：还在跑的子会话如实回报「还在跑」，稍后再收一次即可。\
-                 不传参数表示「把所有我派过、还没收过的子会话都收一遍」；也可以按\
-                 `task_ids`（派活时给的任务号）或 `session_ids`（子会话 id）挑。\n\n\
-                 子会话停在等你回答时，这里会回报它的问题：用 `session.reply` 代它回答，\
-                 回答之后再收一次就能拿到结果。"
-            }
-            Lang::En => {
-                "Harvest results from sessions you already delegated to (no re-run).\n\n\
-                 When every child has finished, their conclusions come back into my own context \
-                 on their own, so this is not a mandatory step: use it for the full text of a long \
-                 conclusion, for the question a child is stuck on, to check progress that has not \
-                 settled, or to fetch a fresh copy. The call returns a receipt immediately and \
-                 never blocks: a child that is still running is reported as such — collect again \
-                 later. With no arguments it harvests every child of this session not yet \
-                 collected; otherwise pick by `task_ids` (the id you gave when delegating) or \
-                 `session_ids`.\n\n\
-                 When a child is waiting for a human answer, its question shows up here: answer it \
-                 with `session.reply`, then harvest again to get the result."
-            }
-        }
+        collect_desc(lang)
     }
 
     fn parameters(&self, lang: Lang) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "task_ids": {
-                    "type": "array", "items": {"type": "string"},
-                    "description": match lang { Lang::Zh => "派活时给的任务号；不传表示全部未收割的子会话", Lang::En => "task ids you used when delegating; omit for every unharvested child" }
-                },
-                "session_ids": {
-                    "type": "array", "items": {"type": "string"},
-                    "description": match lang { Lang::Zh => "子会话 id（`session.list` 里能看到父会话指向）", Lang::En => "child session ids (visible in session.list via the parent pointer)" }
-                },
-                "wait": {
-                    "type": "boolean",
-                    "description": match lang { Lang::Zh => "true 表示等到落定再回（最长由宿主 timeout 限定）；缺省 false 只回执", Lang::En => "true waits until settled (bounded by the host timeout); default false returns a receipt only" }
-                }
-            }
-        })
+        collect_params(lang)
     }
 
-    async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
+    async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
+        let lang = cx.lang();
         let Some(host) = self.host.upgrade() else {
-            return Ok(ToolResult::text(
-                "宿主已经释放，收不到子会话结果了。把已知结论写下来继续。",
-            ));
+            return Ok(ToolResult::text(match lang {
+                Lang::Zh => "宿主已经释放，收不到子会话结果了。把已知结论写下来继续。",
+                Lang::En => {
+                    "The host is gone, so no child results can be collected. Write down what I already know and carry on."
+                }
+            }));
         };
         let req = HarvestRequest {
             task_ids: string_list(&args, "task_ids"),
@@ -267,7 +293,7 @@ impl Tool for CollectResultTool {
             wait: args.get("wait").and_then(Value::as_bool).unwrap_or(false),
         };
         Ok(ToolResult::text(
-            crate::harvest::harvest(host.as_ref(), &self.session, req).await,
+            crate::harvest::harvest(host.as_ref(), &self.session, req, lang).await,
         ))
     }
 }
@@ -296,7 +322,24 @@ mod tests {
         let spec = subagent_spec(Lang::Zh);
         assert_eq!(spec.name, "subagent");
         assert_eq!(spec.description, subagent_desc(Lang::Zh));
-        assert_eq!(spec.parameters, subagent_params());
+        assert_eq!(spec.parameters, subagent_params(Lang::Zh));
+    }
+
+    #[test]
+    fn both_specs_are_bilingual_and_static() {
+        // 两件工具的描述与参数都不依赖实例，上下文统计拿同一份，不许少算一件。
+        let zh: Vec<String> = crate::specs(Lang::Zh).into_iter().map(|s| s.name).collect();
+        assert_eq!(zh, vec!["subagent", "collect_result"]);
+        assert_eq!(collect_result_spec(Lang::Zh).name, "collect_result");
+        assert_ne!(
+            collect_desc(Lang::Zh),
+            collect_desc(Lang::En),
+            "两种语言不能是同一份文案"
+        );
+        assert_eq!(
+            collect_result_spec(Lang::Zh).parameters,
+            collect_params(Lang::Zh)
+        );
     }
 
     #[test]

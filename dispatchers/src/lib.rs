@@ -21,13 +21,14 @@ pub use dispatch::dispatch;
 pub use harvest::harvest;
 pub use host::{ChildFacts, DispatchHost, HarvestRequest, Spawned, Wake};
 pub use ledger::ChildRecord;
-pub use tools::{install, subagent_spec};
+pub use tools::{collect_result_spec, install, subagent_spec};
 pub use watch::watch;
 
-/// 内核 `Toolkit` 之外、本包提供的工具定义（`subagent`）。`collect_result` 的份额
-/// 极小且要一条会话的弱引用，统计时不为它造实例。
+/// 内核 `Toolkit` 之外、本包提供的全部工具定义（`subagent` 与 `collect_result`）。
+///
+/// 两件的描述与参数都不依赖实例——统计上下文时按这一份算，不要漏算 `collect_result`。
 pub fn specs(lang: ratom::Lang) -> Vec<ratom::ToolSpec> {
-    vec![subagent_spec(lang)]
+    vec![subagent_spec(lang), collect_result_spec(lang)]
 }
 
 #[cfg(test)]
@@ -38,7 +39,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use ratom::DelegatedTask;
+    use ratom::{DelegatedTask, Lang};
 
     #[derive(Default)]
     struct Inner {
@@ -59,8 +60,7 @@ mod tests {
 
     impl FakeHost {
         fn new(tag: &str) -> Arc<Self> {
-            let dir =
-                std::env::temp_dir().join(format!("ratom-disp-{tag}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("ratom-disp-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             Arc::new(Self {
                 dir,
@@ -144,7 +144,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_returns_receipts_and_writes_the_ledger() {
         let host = FakeHost::new("dispatch");
-        let out = dispatch(host.as_ref(), "p1", vec![task("t1"), task("t2")]).await;
+        let out = dispatch(host.as_ref(), "p1", vec![task("t1"), task("t2")], Lang::Zh).await;
         assert!(out.contains("`t1` → 会话 `c-t1`（已起跑）"), "{out}");
         assert!(out.contains("结论不在这里返回"), "{out}");
         let rows = ledger::read(&host.dir, "p1");
@@ -156,7 +156,7 @@ mod tests {
     #[tokio::test]
     async fn watch_notifies_once_and_brings_the_conclusion_along() {
         let host = FakeHost::new("watch");
-        dispatch(host.as_ref(), "p1", vec![task("t1")]).await;
+        dispatch(host.as_ref(), "p1", vec![task("t1")], Lang::Zh).await;
         {
             let mut inner = host.inner.lock().unwrap();
             inner.facts.insert(
@@ -168,7 +168,7 @@ mod tests {
                 },
             );
         }
-        watch(host.as_ref(), "p1").await;
+        watch(host.as_ref(), "p1", Lang::Zh).await;
         {
             let inner = host.inner.lock().unwrap();
             assert_eq!(inner.appended.len(), 1, "一次派活只通知一次");
@@ -183,7 +183,7 @@ mod tests {
             );
         }
         // 第二次走：账本已标 notified，什么都不做。
-        watch(host.as_ref(), "p1").await;
+        watch(host.as_ref(), "p1", Lang::Zh).await;
         assert_eq!(host.inner.lock().unwrap().appended.len(), 1);
         let _ = std::fs::remove_dir_all(&host.dir);
     }
@@ -191,9 +191,9 @@ mod tests {
     #[tokio::test]
     async fn watch_waits_while_a_child_is_still_running() {
         let host = FakeHost::new("watch-running");
-        dispatch(host.as_ref(), "p1", vec![task("t1")]).await;
+        dispatch(host.as_ref(), "p1", vec![task("t1")], Lang::Zh).await;
         host.inner.lock().unwrap().running.push("c-t1".into());
-        watch(host.as_ref(), "p1").await;
+        watch(host.as_ref(), "p1", Lang::Zh).await;
         assert!(
             host.inner.lock().unwrap().appended.is_empty(),
             "还有子会话在跑就不能通知"
@@ -203,7 +203,7 @@ mod tests {
     #[tokio::test]
     async fn harvest_reports_progress_and_marks_collected() {
         let host = FakeHost::new("harvest");
-        dispatch(host.as_ref(), "p1", vec![task("t1"), task("t2")]).await;
+        dispatch(host.as_ref(), "p1", vec![task("t1"), task("t2")], Lang::Zh).await;
         {
             let mut inner = host.inner.lock().unwrap();
             inner.facts.insert(
@@ -226,7 +226,7 @@ mod tests {
             );
         }
         let req = HarvestRequest::default();
-        let out = harvest(host.as_ref(), "p1", req).await;
+        let out = harvest(host.as_ref(), "p1", req, Lang::Zh).await;
         assert!(out.contains("中间省略"), "长结论要掐头去尾保留两端：{out}");
         assert!(out.contains("· 还在跑"), "状态要说人话：{out}");
         assert!(out.contains("run `r-7`"), "在跑的那一轮要报出来：{out}");
@@ -235,7 +235,7 @@ mod tests {
         assert!(!rows[1].harvested, "还在跑的那条不算收过");
 
         // 再收一次：默认只收没收过的，于是只剩还在跑的那条。
-        let out = harvest(host.as_ref(), "p1", HarvestRequest::default()).await;
+        let out = harvest(host.as_ref(), "p1", HarvestRequest::default(), Lang::Zh).await;
         assert!(out.contains("c-t2"), "{out}");
         assert!(!out.contains("c-t1"), "收过的不再重复：{out}");
         let _ = std::fs::remove_dir_all(&host.dir);
@@ -244,7 +244,7 @@ mod tests {
     #[tokio::test]
     async fn harvest_reports_when_nothing_was_ever_delegated() {
         let host = FakeHost::new("harvest-empty");
-        let out = harvest(host.as_ref(), "p1", HarvestRequest::default()).await;
+        let out = harvest(host.as_ref(), "p1", HarvestRequest::default(), Lang::Zh).await;
         assert!(out.contains("还没派过子任务"), "{out}");
     }
 }

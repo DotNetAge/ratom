@@ -12,7 +12,7 @@ use crate::host::{AgentDone, WorkerStatus};
 const ANSWER_CHARS: usize = 8000;
 
 /// 把长结论掐成「头 + …… + 尾」。
-pub fn trim_answer(text: &str) -> String {
+pub fn trim_answer(text: &str, lang: Lang) -> String {
     let body = text.trim();
     let count = body.chars().count();
     if count <= ANSWER_CHARS {
@@ -23,7 +23,11 @@ pub fn trim_answer(text: &str) -> String {
         .chars()
         .skip(count - ANSWER_CHARS / 3)
         .collect::<String>();
-    format!("{head}\n\n……（中间省略 {} 字）……\n\n{tail}", count - ANSWER_CHARS)
+    let cut = count - ANSWER_CHARS;
+    match lang {
+        Lang::Zh => format!("{head}\n\n……（中间省略 {cut} 字）……\n\n{tail}"),
+        Lang::En => format!("{head}\n\n…({cut} chars elided)…\n\n{tail}"),
+    }
 }
 
 /// 把多行正文缩进成列表项下面的块：多行也留在同一个子会话项里，不散成好几条。
@@ -59,9 +63,12 @@ pub fn spawned(lang: Lang, rows: &[(String, AgentHandle)], fork_turns: u32) -> S
         }
         Lang::En => {
             let inherited = if fork_turns > 0 {
-                format!("Each one inherited my last {fork_turns} turns, so the background did not have to be restated.")
+                format!(
+                    "Each one inherited my last {fork_turns} turns, so the background did not have to be restated."
+                )
             } else {
-                "They cannot see this turn's context, so every prompt I sent is self-contained.".to_string()
+                "They cannot see this turn's context, so every prompt I sent is self-contained."
+                    .to_string()
             };
             format!(
                 "I started {} child sessions, each running its own turn:\n{}\n\n\
@@ -97,13 +104,16 @@ pub fn waited(lang: Lang, dones: &[AgentDone], timeout_ms: u64, timed_out: bool)
     let head = if settled {
         match lang {
             Lang::Zh => format!("我等的 {} 条子会话都落定了：", dones.len()),
-            Lang::En => format!("All {} child sessions I waited on have settled:", dones.len()),
+            Lang::En => format!(
+                "All {} child sessions I waited on have settled:",
+                dones.len()
+            ),
         }
     } else if timed_out {
         match lang {
-            Lang::Zh => format!(
-                "等到 {timeout_ms}ms 还没齐，此刻是这样（**不是失败**，接着等就行）："
-            ),
+            Lang::Zh => {
+                format!("等到 {timeout_ms}ms 还没齐，此刻是这样（**不是失败**，接着等就行）：")
+            }
             Lang::En => format!(
                 "Not settled after {timeout_ms}ms — here is where things stand (this is **not** a failure, just keep waiting):"
             ),
@@ -156,7 +166,7 @@ fn done_line(lang: Lang, done: &AgentDone) -> String {
             match done.answer.as_deref().map(str::trim) {
                 Some(a) if !a.is_empty() => {
                     line.push('\n');
-                    push_quote(&mut line, &trim_answer(a));
+                    push_quote(&mut line, &trim_answer(a, lang));
                 }
                 _ => line.push_str("（它没留下任何正文）"),
             }
@@ -165,9 +175,14 @@ fn done_line(lang: Lang, done: &AgentDone) -> String {
         (Lang::Zh, WorkerStatus::Failed) => {
             let why = done.reason.as_deref().unwrap_or("没给原因");
             let mut line = format!("- 句柄 `{handle}` 没跑完：{why}");
-            if let Some(a) = done.answer.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            if let Some(a) = done
+                .answer
+                .as_deref()
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+            {
                 line.push_str("\n  它跑到这一步为止说的话：\n");
-                push_quote(&mut line, &trim_answer(a));
+                push_quote(&mut line, &trim_answer(a, lang));
             }
             line
         }
@@ -189,7 +204,7 @@ fn done_line(lang: Lang, done: &AgentDone) -> String {
             match done.answer.as_deref().map(str::trim) {
                 Some(a) if !a.is_empty() => {
                     line.push('\n');
-                    push_quote(&mut line, &trim_answer(a));
+                    push_quote(&mut line, &trim_answer(a, lang));
                 }
                 _ => line.push_str("(it left no text at all)"),
             }
@@ -198,9 +213,14 @@ fn done_line(lang: Lang, done: &AgentDone) -> String {
         (Lang::En, WorkerStatus::Failed) => {
             let why = done.reason.as_deref().unwrap_or("no reason given");
             let mut line = format!("- handle `{handle}` did not finish: {why}");
-            if let Some(a) = done.answer.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            if let Some(a) = done
+                .answer
+                .as_deref()
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+            {
                 line.push_str("\n  what it had said so far:\n");
-                push_quote(&mut line, &trim_answer(a));
+                push_quote(&mut line, &trim_answer(a, lang));
             }
             line
         }
@@ -211,7 +231,9 @@ fn done_line(lang: Lang, done: &AgentDone) -> String {
                     line.push('\n');
                     push_quote(&mut line, q);
                 }
-                _ => line.push_str("\n  (it did not state the question clearly; ask it to spell it out)"),
+                _ => line.push_str(
+                    "\n  (it did not state the question clearly; ask it to spell it out)",
+                ),
             }
             line
         }
@@ -306,12 +328,15 @@ mod tests {
     #[test]
     fn long_answer_keeps_head_and_tail() {
         let long: String = "头".repeat(6000) + &"中".repeat(6000) + &"尾".repeat(6000);
-        let trimmed = trim_answer(&long);
+        let trimmed = trim_answer(&long, Lang::Zh);
         assert!(trimmed.starts_with('头'));
         assert!(trimmed.ends_with('尾'));
         assert!(trimmed.contains("中间省略"));
         assert!(trimmed.chars().count() < long.chars().count());
-        assert_eq!(trim_answer("  短  "), "短");
+        assert_eq!(trim_answer("  短  ", Lang::Zh), "短");
+        // 英文会话的省略提示不能是中文。
+        let en = trim_answer(&long, Lang::En);
+        assert!(en.contains("elided") && !en.contains("省略"), "{en:.80}");
     }
 
     #[test]
