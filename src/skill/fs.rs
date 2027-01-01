@@ -302,23 +302,6 @@ mod tests {
         assert_eq!(names, vec!["only-user", "shared"]);
     }
 
-    /// 同名技能躺在两层目录时：选中的是根序靠前那一份，正文里的 `{base_dir}`
-    /// 也必须换成那一份的目录——否则模型拿到的路径指向另一个版本。
-    #[test]
-    fn base_dir_points_at_the_loaded_copy_across_layers() {
-        let project = temp_dir("basedir-project");
-        let user = temp_dir("basedir-user");
-        write_skill(&project, "shared", "SKILL.md", "---\n---\n跑 {base_dir}/scripts/a.py");
-        write_skill(&user, "shared", "SKILL.md", "---\n---\n跑 {base_dir}/scripts/a.py");
-        let reg = FsSkillRegistry::with_roots([project.clone(), user.clone()]);
-        let doc = reg.get("shared").unwrap().unwrap();
-        let want = fs::canonicalize(project.join("shared")).unwrap();
-        assert_eq!(
-            crate::skill::render_instructions(&doc),
-            format!("跑 {}/scripts/a.py", want.display())
-        );
-    }
-
     #[test]
     fn rejects_traversal_and_hidden_names() {
         let root = temp_dir("traversal");

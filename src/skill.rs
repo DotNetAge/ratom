@@ -28,22 +28,18 @@ pub const SKILL_TOOL_NAME: &str = "skill";
 /// 技能正文字符上限；超出按头尾保留截断并标注。
 pub const SKILL_MAX_CHARS: usize = 20000;
 
-/// 正文里的技能目录占位符：同名技能可能同时躺在多层目录里，只有实际加载的那一份才是对的。
+/// 正文里的技能目录占位符（MindX 同款：加载时替换成 `SkillDoc::location`）。
 pub const BASE_DIR_PLACEHOLDER: &str = "{base_dir}";
 
 /// 正文里的技能名占位符。
 pub const SKILL_NAME_PLACEHOLDER: &str = "{skill_name}";
 
-/// 把正文里的占位符换成这一次真正加载的那一份技能。
-///
-/// 技能在上下文里是按名字引用的，同名可能同时存在于 agent 私有、宿主全局、项目、用户四层目录；
-/// 正文若留下字面量 `{base_dir}`，模型只能自己满盘搜，搜到哪一份全凭运气。这里替换成
-/// [`SkillDoc::location`]（实际加载目录的绝对路径），模型就只认这一份。
-/// 宿主没给基准目录时只换名字、保留目录占位符，避免拼出以根目录开头的假路径。
+/// 按 MindX 的做法替换正文里的模板变量：`{base_dir}` → 技能目录（`SkillDoc::location`），
+/// `{skill_name}` → 技能名。宿主没给目录时保留 `{base_dir}` 不动。
 pub fn render_instructions(doc: &SkillDoc) -> String {
     let named = doc.instructions.replace(SKILL_NAME_PLACEHOLDER, &doc.name);
-    match doc.location.as_deref().filter(|base| !base.is_empty()) {
-        Some(base) => named.replace(BASE_DIR_PLACEHOLDER, base),
+    match doc.location.as_deref().filter(|dir| !dir.is_empty()) {
+        Some(dir) => named.replace(BASE_DIR_PLACEHOLDER, dir),
         None => named,
     }
 }
@@ -273,20 +269,22 @@ mod tests {
         SkillTool::new(Arc::new(Fake(doc)))
     }
 
-    /// `{base_dir}` 换成这一次真正加载的那一份目录，`{skill_name}` 换成技能名；
-    /// 没有基准目录时只换名字，绝不拼出以 `/` 开头的假路径。
+    /// `{base_dir}` 换成技能目录，`{skill_name}` 换成技能名；没有目录时只换名字。
     #[test]
     fn placeholders_resolve_to_loaded_dir() {
         let mut d = doc();
-        d.instructions = "运行 {base_dir}/scripts/a.py 看 {skill_name}".to_string();
+        d.instructions = "跑 {base_dir}/scripts/a.py 看 {skill_name}".to_string();
         d.location = Some("/tmp/kit/skills/demo".to_string());
         assert_eq!(
             render_instructions(&d),
-            "运行 /tmp/kit/skills/demo/scripts/a.py 看 demo"
+            "跑 /tmp/kit/skills/demo/scripts/a.py 看 demo"
         );
 
         d.location = None;
-        assert_eq!(render_instructions(&d), "运行 {base_dir}/scripts/a.py 看 demo");
+        assert_eq!(
+            render_instructions(&d),
+            "跑 {base_dir}/scripts/a.py 看 demo"
+        );
     }
 
     fn doc() -> SkillDoc {
@@ -312,7 +310,7 @@ mod tests {
         assert!(out.request.is_none());
     }
 
-    /// 工具返回给模型的正文里不能留字面量 `{base_dir}`：模型只认这一次加载的那一份。
+    /// 工具返回给模型的正文里不能留字面量 `{base_dir}`。
     #[tokio::test]
     async fn tool_output_resolves_base_dir() {
         let mut d = doc();
@@ -321,7 +319,11 @@ mod tests {
             .execute(&cx(), json!({"name": "demo"}))
             .await
             .unwrap();
-        assert!(out.text.starts_with("跑 /skills/demo/scripts/a.py"), "{}", out.text);
+        assert!(
+            out.text.starts_with("跑 /skills/demo/scripts/a.py"),
+            "{}",
+            out.text
+        );
         assert!(!out.text.contains("{base_dir}"));
     }
 
