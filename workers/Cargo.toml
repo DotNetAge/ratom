@@ -13,8 +13,8 @@ keywords = ["agent", "llm", "harness", "subagent", "orchestration"]
 categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
-# 阶段 4 发版时补 `version`：crates.io 不接受只有 path 的依赖。
-ratom = { path = ".." }
+# path 供仓内联编，version 供 crates.io 解析（发版时两者必须一致）。
+ratom = { version = "0.4.0", path = ".." }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
