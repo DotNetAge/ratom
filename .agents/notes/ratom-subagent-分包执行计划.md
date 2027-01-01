@@ -81,7 +81,7 @@ ratom-rpc/             ← 只依赖 ratom + ratom-dispatchers，自己不再实
 |---|---|---|
 | 0 迁入基线 | 完成 | `ratom` `6c68ea0`、`ratom-rpc` `4dc9a36`，两仓工作区干净 |
 | 1 workspace 化 | 完成 | `cargo check/clippy --workspace --all-targets` 全绿；`cargo test --workspace` 全绿；`pack_deb.cargo_package()` 取到 `ratom 0.4.0`；两份 workflow YAML 解析通过；`cargo metadata` 三包 readme 均落地 |
-| 2 dispatchers 下沉 | 未开始 | — |
+| 2 dispatchers 下沉 | 完成 | `ratom-dispatchers` 自带 13 tests 全绿；`ratom-rpc` 侧：`cargo clippy --all-targets -- -D warnings` 全绿、lib 88 / e2e 59 / security 2 / ws 1（lib 少的 4 条 = 随代码搬进包内的 `trim_for_tool`/`answer_preview`/`push_quote`/`ledger_roundtrips`）；`ratom` `cargo test --workspace` 全绿。`ratom-rpc` 里现在只剩 `impl DispatchHost for RatomServer` + `watch_children` 一句「持锁 + `ratom_dispatchers::watch`」 |
 | 3 workers | 未开始 | — |
 | 4 文档与版本 | 部分（两包 README 已随阶段 1 落地，避免 `Cargo.toml` 的 `readme` 字段悬空） | — |
 
@@ -94,6 +94,8 @@ ratom-rpc/             ← 只依赖 ratom + ratom-dispatchers，自己不再实
   ```
 
   即 `drop(session)` 之后紧接着的 `store.open(&id)?` 在 `acquire_seat` 里 `flock(LOCK_EX|LOCK_NB)` 失败。与 workspace 化无关（`Cargo.lock` 无依赖版本变动、`src/` 与 `tests/` 未改）。成因未定位：静态读 `acquire_seat`/`release_seat`（`src/session_fs.rs:288-342`）与 `Drop`（`344-350`）后，本进程内该 path 的席位计数与 fd 生命周期看都闭合，无法解释 fd 仍被持；下一步需在失败分支打印 `SEATS` 内该 path 的条目与本进程打开的 lock fd（`lsof`）再复现取证。复现命令：`cargo test -p ratom --test file_session` 反复跑（约 1/60 命中）。
+
+- `ratom-rpc` e2e `auto_title_fills_title_when_ask_has_none` 偶发失败（60s 等不到标题，`state=stopped`、`title=null`）：改前（`4dc9a36` worktree）全量 10 跑挂 2 次、改后全量 10 跑 0 次、单测 20 跑均为 0 ——**既有 flaky，与本次抽取无关**，成因未定位（疑与整套用例并发下自动起名那次请求被挤掉有关），留待单独取证。
 
 ## 六、暂停点
 

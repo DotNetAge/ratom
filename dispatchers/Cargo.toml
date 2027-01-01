@@ -14,10 +14,12 @@ categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
 # 阶段 4 发版时补 `version`：crates.io 不接受只有 path 的依赖。
-ratom = { path = "..", features = ["tools"] }
+ratom = { path = ".." }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 只为 `wait` 的轮询退避；不带 rt，宿主自己已经有运行时。
+tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
