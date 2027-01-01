@@ -83,8 +83,12 @@ ratom-rpc/             ← 只依赖 ratom + ratom-dispatchers，自己不再实
 | 1 workspace 化 | 完成 | `cargo check/clippy --workspace --all-targets` 全绿；`cargo test --workspace` 全绿；`pack_deb.cargo_package()` 取到 `ratom 0.4.0`；两份 workflow YAML 解析通过；`cargo metadata` 三包 readme 均落地 |
 | 2 dispatchers 下沉 | 完成 | `ratom-dispatchers` 自带 13 tests 全绿；`ratom-rpc` 侧：`cargo clippy --all-targets -- -D warnings` 全绿、lib 88 / e2e 59 / security 2 / ws 1（lib 少的 4 条 = 随代码搬进包内的 `trim_for_tool`/`answer_preview`/`push_quote`/`ledger_roundtrips`）；`ratom` `cargo test --workspace` 全绿。`ratom-rpc` 里现在只剩 `impl DispatchHost for RatomServer` + `watch_children` 一句「持锁 + `ratom_dispatchers::watch`」 |
 | 3 workers | 完成（工具面由 agent 拍板：四动词，无 resume） | `cargo test -p ratom-workers` 19 passed（11 集成 + 6 tools + 2 report）；`cargo clippy -p ratom-workers --all-targets -- -D warnings` 全绿；`cargo test --workspace` 全绿（209+24+14+3+25+1+2+9+1+13+19+2）。`Cargo.toml` 去掉运行期 tokio，形状与 `ratom-dispatchers` 对齐 |
-| 4 文档与版本 | 完成（发布决定待 Ray） | 两包版本 `0.1.0`、`ratom = { version = "0.4.0", path = ".." }`（`2004d08`）；`DESIGN-SUBAGENT.md` 状态列改「已实现」、§4.1 换成落地签名并补 `wait` 两条硬契约；两包 README「状态」与选型判据改为自足表述（不再链不入库的 DESIGN）。两包打包校验随 `ratom 0.4.0` 已发而通过（`cargo package` 两包均绿，`ratom-dispatchers` 校验时真的从 registry 下载了 `ratom v0.4.0` 并编译，证明依赖不是靠本地 path 蒙过去的） |
+| 4 文档与版本 | 完成（三包均已发布） | 两包版本 `0.1.0`、`ratom = { version = "0.4.0", path = ".." }`（`2004d08`）；`DESIGN-SUBAGENT.md` 状态列改「已实现」、§4.1 换成落地签名并补 `wait` 两条硬契约；两包 README「状态」与选型判据改为自足表述（不再链不入库的 DESIGN）。`ratom 0.4.0` / `ratom-workers 0.1.0` / `ratom-dispatchers 0.1.0` 均已在本机 `cargo publish` 到 crates.io；两包打包校验随之通过（`cargo package` 两包均绿，`ratom-dispatchers` 校验时真的从 registry 下载了 `ratom v0.4.0` 并编译，证明依赖不是靠本地 path 蒙过去的） |
 | 5 全面审计 | 完成 | 内核 `src/` 除五单据符号无编排词；两包源码互不 import；`include` 不含两包与 `DESIGN*`；`ci.yml` 已 `--workspace`、wasm 只测 `-p ratom`；`release.yml` 先发 `ratom` 再发两包。**改掉的真缺陷**：① `dispatchers` 文案硬编码宿主方法名 `session.reply`/`session.delete`（破「只依赖 `DispatchHost`」）；② 双语断裂——运行期文案全中文，`Lang` 已贯穿两包全部回执与错误话；③ `specs()` 漏算 `collect_result`（理由「要弱引用造不了实例」站不住；已补 `collect_result_spec`，`specs()` 回两件）；④ `send_input` 收空串、`parse_spawn` 收 `budget: 0`。**验收**：`cargo fmt --check` 绿、`cargo test --workspace` 15 个二进制全绿（新增 `both_specs_are_bilingual_and_static`，dispatchers 14）、`-p ratom` 与两包 `clippy --all-targets -D warnings` 全绿；`ratom-rpc` `fmt`/`clippy` 绿、lib 88 + e2e 59 + security 2 + ws 1 全绿 |
+
+### 发布链路上的遗留
+
+- 推 `v*` tag 会触发 `release.yml` 的 `crates` job（顺序：核 → workers → dispatchers，已发就跳过）。本次该 job **失败**，日志原文 `仓库缺少 Secret CARGO_REGISTRY_TOKEN`——三个包是在本机用本地 cargo 凭据发的。要让 CI 这条路以后能自己走通，需要在仓库 Secrets 里补 `CARGO_REGISTRY_TOKEN`（**不向 Ray 索要令牌内容，只是记下这个待配项**）。
 
 ### 待查项
 

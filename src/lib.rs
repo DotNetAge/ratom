@@ -95,7 +95,8 @@ pub use session_fs::{FileSession, FileSessionStore, SessionEntry};
 #[cfg(not(target_arch = "wasm32"))]
 pub use skill::fs::FsSkillRegistry;
 pub use skill::{
-    SKILL_MAX_CHARS, SKILL_TOOL_NAME, SkillDoc, SkillRegistry, SkillSummary, SkillTool,
+    BASE_DIR_PLACEHOLDER, SKILL_MAX_CHARS, SKILL_NAME_PLACEHOLDER, SKILL_TOOL_NAME, SkillDoc,
+    SkillRegistry, SkillSummary, SkillTool, render_instructions,
 };
 pub use tool::{
     ImageData, TOOL_RESULT_MAX_CHARS, TRUNCATE_MARKER, TRUNCATE_MARKER_EN, Tool, ToolExecutor,
