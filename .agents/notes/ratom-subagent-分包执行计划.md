@@ -82,7 +82,7 @@ ratom-rpc/             ← 只依赖 ratom + ratom-dispatchers，自己不再实
 | 0 迁入基线 | 完成 | `ratom` `6c68ea0`、`ratom-rpc` `4dc9a36`，两仓工作区干净 |
 | 1 workspace 化 | 完成 | `cargo check/clippy --workspace --all-targets` 全绿；`cargo test --workspace` 全绿；`pack_deb.cargo_package()` 取到 `ratom 0.4.0`；两份 workflow YAML 解析通过；`cargo metadata` 三包 readme 均落地 |
 | 2 dispatchers 下沉 | 完成 | `ratom-dispatchers` 自带 13 tests 全绿；`ratom-rpc` 侧：`cargo clippy --all-targets -- -D warnings` 全绿、lib 88 / e2e 59 / security 2 / ws 1（lib 少的 4 条 = 随代码搬进包内的 `trim_for_tool`/`answer_preview`/`push_quote`/`ledger_roundtrips`）；`ratom` `cargo test --workspace` 全绿。`ratom-rpc` 里现在只剩 `impl DispatchHost for RatomServer` + `watch_children` 一句「持锁 + `ratom_dispatchers::watch`」 |
-| 3 workers | 未开始 | — |
+| 3 workers | 完成（工具面由 agent 拍板：四动词，无 resume） | `cargo test -p ratom-workers` 19 passed（11 集成 + 6 tools + 2 report）；`cargo clippy -p ratom-workers --all-targets -- -D warnings` 全绿；`cargo test --workspace` 全绿（209+24+14+3+25+1+2+9+1+13+19+2）。`Cargo.toml` 去掉运行期 tokio，形状与 `ratom-dispatchers` 对齐 |
 | 4 文档与版本 | 部分（两包 README 已随阶段 1 落地，避免 `Cargo.toml` 的 `readme` 字段悬空） | — |
 
 ### 待查项

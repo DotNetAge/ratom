@@ -38,4 +38,6 @@ Ask 型的子代理编排：一个 agent 在同一轮里把活拆给几个子 ag
 
 ## 状态
 
-当前为骨架，按阶段落地。
+已实现：`AgentHost` 抽象（`spawn`/`send`/`wait`/`close`）、四件工具（`spawn_agent`/`wait_agent`/`send_input`/`close_agent`）、
+在册名单与中英双语回执文案。包内 19 项测试通过。**暂无采用者**——需要一个「单前台、父本轮阻塞等齐」的宿主来接；
+`ratom-rpc` 属另一侧，不会接本包。
