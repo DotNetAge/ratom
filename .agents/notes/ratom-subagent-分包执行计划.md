@@ -75,7 +75,27 @@ ratom-rpc/             ← 只依赖 ratom + ratom-dispatchers，自己不再实
   3. 版本：`ratom` 0.5.0（移除 `SubagentTool`/`Toolkit::subagent_tool` 属 breaking）、两包 0.1.0。
 - 验收：`grep -rn "DESIGN" skills/ docs/USAGE.md docs/TOOL_GUIDE.md README.md CLI.md` 零命中（对外文档不得链内部设计文档）。
 
-## 五、暂停点
+## 五、执行进度（随做随记）
+
+| 阶段 | 状态 | 实测证据 |
+|---|---|---|
+| 0 迁入基线 | 完成 | `ratom` `6c68ea0`、`ratom-rpc` `4dc9a36`，两仓工作区干净 |
+| 1 workspace 化 | 完成 | `cargo check/clippy --workspace --all-targets` 全绿；`cargo test --workspace` 全绿；`pack_deb.cargo_package()` 取到 `ratom 0.4.0`；两份 workflow YAML 解析通过；`cargo metadata` 三包 readme 均落地 |
+| 2 dispatchers 下沉 | 未开始 | — |
+| 3 workers | 未开始 | — |
+| 4 文档与版本 | 部分（两包 README 已随阶段 1 落地，避免 `Cargo.toml` 的 `readme` 字段悬空） | — |
+
+### 待查项
+
+- `tests/file_session.rs::title_outlives_rewind_and_memory_keeps_it_in_state` 偶发失败：累计约 260 次运行中出现 3 次，失败项恒为它。**已抓到失败原文**（200 轮循环第 60 轮，日志 `/tmp/fail.log`）：
+
+  ```
+  Error: State("会话已被另一个进程打开（单写者）: …/ratom-title-rewind-<pid>/<id>.jsonl；只想读请用 FileSession::open_snapshot")
+  ```
+
+  即 `drop(session)` 之后紧接着的 `store.open(&id)?` 在 `acquire_seat` 里 `flock(LOCK_EX|LOCK_NB)` 失败。与 workspace 化无关（`Cargo.lock` 无依赖版本变动、`src/` 与 `tests/` 未改）。成因未定位：静态读 `acquire_seat`/`release_seat`（`src/session_fs.rs:288-342`）与 `Drop`（`344-350`）后，本进程内该 path 的席位计数与 fd 生命周期看都闭合，无法解释 fd 仍被持；下一步需在失败分支打印 `SEATS` 内该 path 的条目与本进程打开的 lock fd（`lsof`）再复现取证。复现命令：`cargo test -p ratom --test file_session` 反复跑（约 1/60 命中）。
+
+## 六、暂停点
 
 - 阶段 2 若发现 `ratom-rpc` 的账本/看护与宿主生命周期咬得太死、抽出来需要改内核 API，先停下报，不在内核上开口子。
 - 阶段 3 若 `AgentHost` 的形状逼宿主接受内核类型（如直接把 `SessionId` 写进 trait），说明抽错了层，退回改接口而不是改内核。

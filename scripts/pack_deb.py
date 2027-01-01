@@ -24,13 +24,21 @@ DEPENDS = "libc6 (>= 2.35), libgcc-s1"
 
 
 def cargo_package() -> dict:
+    """取 `ratom` 自己的元数据。
+
+    workspace 下 `packages` 的顺序由成员排序决定（`ratom-workers` 会排在前面），
+    不能按位置取第一个。
+    """
     out = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
         check=True,
         capture_output=True,
         text=True,
     ).stdout
-    return json.loads(out)["packages"][0]
+    for pkg in json.loads(out)["packages"]:
+        if pkg["name"] == "ratom":
+            return pkg
+    sys.exit("cargo metadata 里没有名为 ratom 的包")
 
 
 def control_file(pkg: dict, arch: str) -> str:

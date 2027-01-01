@@ -46,15 +46,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # AGENTS.md 第 7 节的三条硬门，顺序与本地一致
+      # AGENTS.md 第 7 节的三条硬门，顺序与本地一致。
+      # workspace 化后一条命令覆盖内核与两个编排包。
       - name: cargo test
-        run: cargo test --all-targets
+        run: cargo test --workspace --all-targets
 
       - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # 只有内核承诺 wasm：两个编排包带 tokio 与本地进程假设。
       - name: cargo check wasm32
-        run: cargo check --target wasm32-unknown-unknown --lib
+        run: cargo check --target wasm32-unknown-unknown --lib -p ratom
 
   minimal-core:
     name: 零 HTTP 内核（no-default-features）
@@ -66,11 +68,12 @@ jobs:
           components: clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      # 关闭 openai 后内核不应再拉 reqwest 与 wasm 绑定，且必须仍可编译、可 lint
+      # 关闭 openai 后内核不应再拉 reqwest 与 wasm 绑定，且必须仍可编译、可 lint。
+      # 两个编排包依赖内核的默认 feature 组合，不参与这条门。
       - name: cargo clippy --no-default-features
-        run: cargo clippy --all-targets --no-default-features -- -D warnings
+        run: cargo clippy -p ratom --all-targets --no-default-features -- -D warnings
       - name: cargo check wasm32 --no-default-features
-        run: cargo check --target wasm32-unknown-unknown --lib --no-default-features
+        run: cargo check --target wasm32-unknown-unknown --lib -p ratom --no-default-features
 
   msrv:
     name: MSRV 1.88
@@ -81,4 +84,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Cargo.lock 入库，MSRV 以锁定版本为准
       - name: cargo check --locked
-        run: cargo check --all-targets --locked
+        run: cargo check --workspace --all-targets --locked

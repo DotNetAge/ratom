@@ -1,0 +1,23 @@
+[package]
+name = "ratom-dispatchers"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Tell-style sub-agent orchestration for ratom: dispatch returns at once, completion watcher brings the answers back"
+license = "MIT"
+repository = "https://github.com/DotNetAge/ratom"
+homepage = "https://github.com/DotNetAge/ratom"
+documentation = "https://docs.rs/ratom-dispatchers"
+readme = "README.md"
+keywords = ["agent", "llm", "harness", "subagent", "dispatch"]
+categories = ["api-bindings", "asynchronous"]
+
+[dependencies]
+# 阶段 4 发版时补 `version`：crates.io 不接受只有 path 的依赖。
+ratom = { path = "..", features = ["tools"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

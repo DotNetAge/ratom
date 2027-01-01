@@ -1,0 +1,26 @@
+[package]
+name = "ratom-workers"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Ask-style sub-agent orchestration for ratom: spawn workers, wait in the same turn, merge their answers"
+license = "MIT"
+repository = "https://github.com/DotNetAge/ratom"
+homepage = "https://github.com/DotNetAge/ratom"
+documentation = "https://docs.rs/ratom-workers"
+readme = "README.md"
+keywords = ["agent", "llm", "harness", "subagent", "orchestration"]
+categories = ["api-bindings", "asynchronous"]
+
+[dependencies]
+# 阶段 4 发版时补 `version`：crates.io 不接受只有 path 的依赖。
+ratom = { path = ".." }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

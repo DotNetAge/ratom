@@ -1,3 +1,8 @@
+# 内核 + 两个可选编排包同仓：三者与 `DelegatedTask` 的形状强耦合，一次 CI 跑通。
+# 发布仍是三个独立 crate；根 package 同时是 workspace root，CLI bin 留在这里。
+[workspace]
+members = ["workers", "dispatchers"]
+
 [package]
 name = "ratom"
 version = "0.4.0"

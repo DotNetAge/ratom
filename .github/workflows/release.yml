@@ -171,22 +171,9 @@ jobs:
             exit 1
           fi
 
-      # 手工发过一次后重跑工作流会撞「版本已存在」，先查稀疏索引
-      - name: 是否已发布
-        id: published
-        run: |
-          set -eu
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if curl -fsS "https://index.crates.io/ra/to/ratom" | grep -q "\"vers\":\"${version}\""; then
-            echo "ratom ${version} 已在索引里，跳过发布"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      # 缺 token 时报一句话而不是 cargo 的一串 401，便于判断是配置问题还是代码问题
-      - name: 发布
-        if: steps.published.outputs.skip != 'true'
+      # 顺序固定：内核先上索引，两个编排包才能解析到它。
+      # 每个包各自查索引跳过重跑，缺 token 时报一句话而不是 cargo 的一串 401。
+      - name: 发布（内核先行，两个编排包随后）
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
@@ -195,4 +182,40 @@ jobs:
             echo "::error::仓库缺少 Secret CARGO_REGISTRY_TOKEN（在 crates.io 的账号设置里生成发布用令牌，再写入本仓库的 Secrets）"
             exit 1
           fi
-          cargo publish
+
+          # crates.io 稀疏索引的路径规则：1/2/3 字符另有前缀，4 字符以上按前二/次二切
+          index_path() {
+            case ${#1} in
+              1) echo "1/$1" ;;
+              2) echo "2/$1" ;;
+              3) echo "3/${1:0:1}/$1" ;;
+              *) echo "${1:0:2}/${1:2:2}/$1" ;;
+            esac
+          }
+
+          published() {
+            curl -fsS "https://index.crates.io/$(index_path "$1")" \
+              | grep -q "\"vers\":\"$2\"" || return 1
+          }
+
+          publish_one() {
+            name="$1"; ver="$2"
+            if published "$name" "$ver"; then
+              echo "${name} ${ver} 已在索引里，跳过"
+              return 0
+            fi
+            cargo publish -p "$name"
+            # 等索引可见：下一个包要靠它解析依赖
+            for _ in $(seq 1 30); do
+              published "$name" "$ver" && return 0
+              sleep 10
+            done
+            echo "::error::${name} ${ver} 发布后 5 分钟内索引仍不可见"
+            return 1
+          }
+
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          publish_one ratom "$version"
+          for p in ratom-workers ratom-dispatchers; do
+            publish_one "$p" "$(sed -n 's/^version = "\(.*\)"/\1/p' "$p/Cargo.toml" | head -1)"
+          done

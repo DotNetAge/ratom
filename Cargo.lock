@@ -878,6 +878,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratom-dispatchers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ratom",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "ratom-workers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ratom",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
