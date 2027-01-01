@@ -2,7 +2,7 @@
 
 说明如何为 `ratom` 编写自定义工具：`Tool` 协议、返回值的三种配料、参数校验、上下文读取、取消、授权请求、`Toolbox` 与自定义 `ToolExecutor`。配套可运行示例为 `examples/tool_guide.rs`。
 
-> 本文与源码同步描述：`Tool::execute -> Result<ToolResult, BoxError>`、内核图片通道 / 结果兜底 / 只读并发、`bash` 的 `justification` 与 `prefix_rule`、`tools::error` 三段式回执与 `tools::args` 全层级参数归一化。`tools` feature 提供六个文件工具、`Toolkit` 与 `task_write` / `task_list` / `ask_user` / `subagent`（最后一个不进任何预设）；`skill`（内核 `src/skill.rs`）在 native 下默认按 `.agents/skills` → `~/.agents/skills` 发现，宿主注入 `SkillRegistry` 即覆盖；`mcp` 只解析 `.agents/mcp.json` → `~/.agents/mcp.json` 清单，客户端运行时归生态包。委派的执行与多 Agent 编排不在本库，工具只上交单据（[../AGENTS.md](../AGENTS.md) §3）。
+> 本文与源码同步描述：`Tool::execute -> Result<ToolResult, BoxError>`、内核图片通道 / 结果兜底 / 只读并发、`bash` 的 `justification` 与 `prefix_rule`、`tools::error` 三段式回执与 `tools::args` 全层级参数归一化。`tools` feature 提供六个文件工具、`Toolkit` 与 `task_write` / `task_list` / `ask_user`；`skill`（内核 `src/skill.rs`）在 native 下默认按 `.agents/skills` → `~/.agents/skills` 发现，宿主注入 `SkillRegistry` 即覆盖；`mcp` 只解析 `.agents/mcp.json` → `~/.agents/mcp.json` 清单，客户端运行时归生态包。委派单据（`DelegateRequest`）是内核契约，交单工具与多 Agent 编排由宿主实现（[../AGENTS.md](../AGENTS.md) §3）。
 
 相关文档：[USAGE.md](USAGE.md)（库使用）、[HOOK_GUIDE.md](HOOK_GUIDE.md)（钩子）、[../AGENTS.md](../AGENTS.md)（军规与不变量）。
 
@@ -136,7 +136,7 @@ Ok(ToolResult::delegate(DelegateRequest::new(vec![DelegatedTask {
 - 该轮照常提交（`tool_use` 必须被兑现），同批未执行的 `tool_call` 补占位结果，被委派那条留空等宿主写真实结果。
 - 宿主兑现：按 `req.tasks` 起子会话并行跑，跑完用 `session.admit(&Message::tool(&req.tool_call_id, 汇总))` 写回消息线，再 `session.run(Agent::resume(session.load()?))` 续跑。
 - 一次调用可带多个任务（`tasks` 是数组），内核在本轮第一个交单就终止；要在拿到结果后继续推理，必须走上面的「写回结果再重起」，不要在同批再调一次。
-- 内核自带 `subagent` 工具（`tools` feature）就是这条路的最小实现，它故意不进任何预设：不处理 `Stop(Delegated)` 的宿主装它会把自己的派活当意外终止。
+- 内核不提供 `subagent` 工具：宿主自带的交单工具返回 `ToolResult::delegate(...)` 即走这条路；不处理 `Stop(Delegated)` 的宿主不应向模型暴露交单工具。
 
 ### 3.3 `Err(BoxError)`
 

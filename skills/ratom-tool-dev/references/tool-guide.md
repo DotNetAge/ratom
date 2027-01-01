@@ -27,7 +27,7 @@ updated: 2026-12-29
 
 Explains how to write custom tools for `ratom`: the `Tool` protocol, the three ingredients of the return value, parameter validation, context access, cancellation, authorization requests, `Toolbox` and custom `ToolExecutor`, plus a complete runnable program.
 
-> Scope: `Tool::execute -> Result<ToolResult, BoxError>`, the kernel's image channel / result fallback / read-only concurrency, `bash`'s `justification` and `prefix_rule`, the three-part receipts from `tools::error`, and full-level parameter normalization in `tools::args`. The `tools` feature provides six file tools, `Toolkit` and `task_write` / `task_list` / `ask_user` / `subagent` (the last one ships in no preset); `skill` (kernel `src/skill.rs`) on native discovers `.agents/skills` → `~/.agents/skills` by default, and injecting a `SkillRegistry` from the host overrides that; `mcp` only parses the `.agents/mcp.json` → `~/.agents/mcp.json` manifest, and the client runtime belongs to the ecosystem package. Executing a delegation and multi-Agent orchestration are not part of this library; a tool only hands up the request (`AGENTS.md` §3).
+> Scope: `Tool::execute -> Result<ToolResult, BoxError>`, the kernel's image channel / result fallback / read-only concurrency, `bash`'s `justification` and `prefix_rule`, the three-part receipts from `tools::error`, and full-level parameter normalization in `tools::args`. The `tools` feature provides six file tools, `Toolkit` and `task_write` / `task_list` / `ask_user`; `skill` (kernel `src/skill.rs`) on native discovers `.agents/skills` → `~/.agents/skills` by default, and injecting a `SkillRegistry` from the host overrides that; `mcp` only parses the `.agents/mcp.json` → `~/.agents/mcp.json` manifest, and the client runtime belongs to the ecosystem package. Executing a delegation and multi-Agent orchestration are not part of this library; a tool only hands up the request (`AGENTS.md` §3).
 
 Related documents (all inside the ratom repository): `docs/USAGE.md` (library usage), `docs/HOOK_GUIDE.md` (hooks), `docs/TOOL_GUIDE.md` (this document), `AGENTS.md` (invariants and hard rules).
 
@@ -166,7 +166,7 @@ Ok(ToolResult::delegate(DelegateRequest::new(vec![DelegatedTask {
 - The round is committed as usual (`tool_use` must be honoured): the other calls in the batch get placeholder results, and the delegated one is left empty for the host to fill with the real answer.
 - The host fulfils it by starting child sessions over `req.tasks` (parallel is fine), then writing back with `session.admit(&Message::tool(&req.tool_call_id, summary))` and resuming via `session.run(Agent::resume(session.load()?))`.
 - One call may carry several tasks; the kernel stops at the first slip, so continuing after the results must go through the write-back-and-restart path above — do not call the tool again in the same batch.
-- The built-in `subagent` tool (the `tools` feature) is the minimal implementation of this path, and it deliberately ships in no preset: a host that does not handle `Stop(Delegated)` would take its own delegation as an unexpected abort.
+- The kernel ships no `subagent` tool: a host-provided hand-off tool returns `ToolResult::delegate(...)` on this path; a host that does not handle `Stop(Delegated)` must not expose one to the model.
 
 ### 3.3 `Err(BoxError)`
 

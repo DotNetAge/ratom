@@ -230,7 +230,7 @@ registry.unregister("run-1");
 
 ### 11. 多 Agent：只用 Registry
 
-内核不执行子代理：`subagent`（`tools` feature，`Toolkit::subagent_tool(agent)` 装）只把 `DelegateRequest` 上交宿主，调度与 join 归宿主；它不进任何预设，不处理 `Stop(Delegated)` 的宿主不能装它。也没有 `collect_results`。并行跑多个实例只要三件事：
+内核不执行子代理，也不内置 `subagent` 工具和 `collect_results`：委派是宿主兑现的请求。内核只定义 `DelegateRequest` 单据与 `Stop(Delegated)` 终局；交单工具由宿主自带（在 `execute` 里构造单据，不跑 `Agent`），不处理 `Stop(Delegated)` 的宿主不应向模型暴露它。调度与 join 归宿主。并行跑多个实例只要三件事：
 
 ```rust
 let reg = Registry::new();

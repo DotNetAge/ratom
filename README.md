@@ -115,7 +115,7 @@ A turn that failed or stopped to ask the user is not committed: the files hold o
 
 A tool does more than ask the user: it can also hand off a delegate slip. The kernel turns "I want this done elsewhere" into plain data for the host. Who runs it, in what order, how much in parallel, whether to retry — all of that stays with the host; the kernel neither schedules nor joins. The host sends the result back as this turn's tool result and the model keeps reasoning.
 
-The `subagent` tool (behind the `tools` feature) is one implementation of that protocol: one call may carry several tasks to run in parallel, each with a stable id and a self-contained prompt (a child session cannot see this conversation).
+The kernel ships no hand-off tool: a host-provided tool builds the `DelegateRequest` — one call may carry several tasks, each with a stable id and a self-contained prompt (a child session cannot see this conversation) — and the host decides how to fulfill it, from joining all children before resuming to returning session ids immediately and delivering conclusions later.
 
 ## More examples
 

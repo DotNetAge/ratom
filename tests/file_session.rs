@@ -14,13 +14,12 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::stream;
-#[cfg(feature = "tools")]
 use ratom::ToolCallDelta;
 use ratom::{
-    Agent, ChatRequest, Chunk, FileSessionStore, Identity, Llm, LlmError, LlmStream, MemorySession,
-    Message, RefMode, RefNode, RefStatus, RunCx, Session, SessionId, TurnStart, Usage, WindowState,
+    Agent, BoxError, ChatRequest, Chunk, DelegateRequest, DelegatedTask, FileSessionStore, Identity,
+    Llm, LlmError, LlmStream, MemorySession, Message, RefMode, RefNode, RefStatus, RunCx, Session,
+    SessionId, Tool, ToolResult, TurnStart, Usage, WindowState,
 };
-#[cfg(feature = "tools")]
 use serde_json::json;
 
 // ─────────────────────────── 脚本化模型 ───────────────────────────
@@ -452,15 +451,47 @@ async fn rewind_boundary_skips_rounds_with_open_tool_calls() -> Result<(), Box<d
 
 // ─────────────────────────── 委派兑现 ───────────────────────────
 
+/// 驱动器自带的交单器：模型发出 `subagent` 调用，这里只把参数变成委派单据。
+/// 内核不提供这个工具；它是宿主 / 驱动器层的最小样本。
+struct DelegateStub;
+
+#[async_trait]
+impl Tool for DelegateStub {
+    fn name(&self) -> &str {
+        "subagent"
+    }
+
+    fn description(&self, _lang: ratom::Lang) -> &str {
+        "test stub: hand tasks to the host"
+    }
+
+    fn parameters(&self, _lang: ratom::Lang) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+
+    fn supports_parallel(&self) -> bool {
+        true
+    }
+
+    async fn execute(
+        &self,
+        _cx: &RunCx,
+        args: serde_json::Value,
+    ) -> Result<ToolResult, BoxError> {
+        let tasks: Vec<DelegatedTask> = serde_json::from_value(
+            args.get("tasks").cloned().unwrap_or(serde_json::Value::Null),
+        )?;
+        Ok(ToolResult::delegate(DelegateRequest::new(tasks)))
+    }
+}
+
 /// 回放多段式回答（含工具调用段），用于「派活 → 子会话跑 → 带结果重起」。
-#[cfg(feature = "tools")]
 #[derive(Clone)]
 struct Planner {
     replies: Arc<Vec<Vec<Chunk>>>,
     calls: Arc<AtomicUsize>,
 }
 
-#[cfg(feature = "tools")]
 impl Planner {
     fn new(replies: Vec<Vec<Chunk>>) -> Self {
         Self {
@@ -470,7 +501,6 @@ impl Planner {
     }
 }
 
-#[cfg(feature = "tools")]
 #[async_trait]
 impl Llm for Planner {
     async fn stream(&self, _cx: &RunCx, _req: ChatRequest) -> Result<LlmStream, LlmError> {
@@ -486,7 +516,6 @@ impl Llm for Planner {
     }
 }
 
-#[cfg(feature = "tools")]
 fn done(reason: &str) -> Chunk {
     Chunk::Done {
         finish_reason: reason.to_string(),
@@ -499,7 +528,6 @@ fn done(reason: &str) -> Chunk {
     }
 }
 
-#[cfg(feature = "tools")]
 fn hand_off(call_id: &str, tasks: serde_json::Value) -> Vec<Chunk> {
     vec![
         Chunk::ToolCall(ToolCallDelta {
@@ -512,7 +540,6 @@ fn hand_off(call_id: &str, tasks: serde_json::Value) -> Vec<Chunk> {
     ]
 }
 
-#[cfg(feature = "tools")]
 #[tokio::test]
 async fn delegation_fulfilled_by_child_sessions_then_resumes() -> Result<(), Box<dyn Error>> {
     use ratom::{ExternalRequest, Origin, Outcome, StopReason};
@@ -537,7 +564,7 @@ async fn delegation_fulfilled_by_child_sessions_then_resumes() -> Result<(), Box
     let out = parent
         .run(
             Agent::ask("分头去问")
-                .tool(ratom::SubagentTool::new())
+                .tool(DelegateStub)
                 .llm(lead.clone()),
         )
         .await?;

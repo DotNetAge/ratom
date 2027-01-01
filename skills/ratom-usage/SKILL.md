@@ -232,7 +232,7 @@ registry.unregister("run-1");
 
 ### 11. Multi-agent: Registry only
 
-The kernel has no executing sub-agent and no `collect_results` tool: a delegation is a request the host fulfils. The `subagent` tool (`tools` feature, installed by `Toolkit::subagent_tool(agent)`) is the minimal declarative implementation — it runs no `Agent` itself, ships in no preset, and a host that does not handle `Stop(Delegated)` must not install it. Running multiple instances in parallel needs only three things:
+The kernel has no executing sub-agent, no built-in `subagent` tool, and no `collect_results` tool: a delegation is a request the host fulfils. The kernel only defines the `DelegateRequest` slip and the `Stop(Delegated)` outcome; a host-provided hand-off tool builds the slip in its `execute` (it runs no `Agent` itself), and a host that does not handle `Stop(Delegated)` must not expose one. Running multiple instances in parallel needs only three things:
 
 ```rust
 let reg = Registry::new();

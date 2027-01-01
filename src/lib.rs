@@ -103,8 +103,6 @@ pub use tool::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use tools::Bash;
-#[cfg(all(feature = "tools", not(target_arch = "wasm32")))]
-pub use tools::SubagentTool;
 pub use transport::{ByteStream, Transport};
 
 /// 现在的 Unix 毫秒。内核只有这一处取墙钟：消息时间戳、会话档案里的 `at`、

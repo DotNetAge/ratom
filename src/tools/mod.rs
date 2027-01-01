@@ -26,8 +26,6 @@ pub mod ask_user;
 #[cfg(all(feature = "tools", not(target_arch = "wasm32")))]
 pub mod file;
 #[cfg(all(feature = "tools", not(target_arch = "wasm32")))]
-pub mod subagent;
-#[cfg(all(feature = "tools", not(target_arch = "wasm32")))]
 pub mod toolkit;
 
 #[cfg(all(feature = "tools", not(target_arch = "wasm32")))]
@@ -40,8 +38,6 @@ pub use file::{EditTool, GlobTool, GrepTool, LsTool, ReadTool, WriteTool};
 pub use limits::FileLimits;
 #[cfg(feature = "tools")]
 pub use memory::MemoryFileState;
-#[cfg(all(feature = "tools", not(target_arch = "wasm32")))]
-pub use subagent::SubagentTool;
 #[cfg(feature = "tools")]
 pub use task::{TaskListTool, TaskWriteTool};
 #[cfg(all(feature = "tools", not(target_arch = "wasm32")))]

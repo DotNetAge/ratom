@@ -17,7 +17,7 @@ serde_json = "1"     # 自定义工具时解析参数
 |---|---|---|
 | `openai` | 开 | 内置 HTTP 客户端（含 wasm 绑定）；关闭后必须自己实现 `Llm` |
 | `control` | 开 | `Registry` / `RunHandle` / `Status` 控制平面与 `Agent::registry()` |
-| `tools` | 关 | 参考工具集：`tools::file` 六个文件工具、`tools::task`（`task_write`/`task_list`）、`tools::ask_user`、`tools::subagent`（声明式委派，不进任何预设）、`Toolkit` 与 `Preset`、`tools::limits`/`memory`；native 侧启用 `regex`/`globset`/`image` 可选依赖。`tools::error`/`hash`/`state`/`path` 始终编译 |
+| `tools` | 关 | 参考工具集：`tools::file` 六个文件工具、`tools::task`（`task_write`/`task_list`）、`tools::ask_user`、`Toolkit` 与 `Preset`、`tools::limits`/`memory`；native 侧启用 `regex`/`globset`/`image` 可选依赖。`tools::error`/`hash`/`state`/`path` 始终编译 |
 
 只要纯循环内核：
 
@@ -477,7 +477,7 @@ if let Outcome::Stopped { request: Some(req), .. } = out {
 - 委派与问人共用一个 `request` 字段，用 `as_delegate()` / `as_input()` 区分。
 - 内核只上交单据，不排先后、不 join、不重试，也不在本进程里跑第二个 Agent。
 - 宿主把结果作为本轮工具结果送回，模型据此继续推理。
-- `subagent` 工具（`tools` feature）是这套协议的一个实现：一次调用可带多个任务并行派发（一次最多 8 个），每个任务给一个稳定 id 与自足的 prompt。它不进任何预设，要显式注册：`Toolkit::new(".").subagent_tool(agent)`。
+- 委派不是内置工具：内核只给 `DelegateRequest` 单据与 `Stop(Delegated)` 终局。宿主自带交单工具（一次调用可带多个任务，每个任务给稳定 id 与自足的 prompt），兑现方式由宿主决定：等齐子会话后汇总回灌，或当场回执会话 id、父会话继续，结论由宿主自己的通道送回。
 
 ## 十二、取消
 

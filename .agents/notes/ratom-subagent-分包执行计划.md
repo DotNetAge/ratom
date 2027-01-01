@@ -1,0 +1,81 @@
+# ratom 子代理编排分包：执行计划
+
+设计口径见 `docs/DESIGN-SUBAGENT.md`（本地，不入库）。本文只写怎么动、按什么顺序动、每步怎么验收。
+
+## 一、事实基线
+
+| 项 | 现状 |
+|---|---|
+| `ratom` | 0.4.0，**单 package**；内核只留 `DelegateRequest`/`DelegatedTask`/`ToolResult::delegate`/`Stop(Delegated)`/`Event::Delegated`；`src/tools/subagent.rs` 不存在 |
+| `ratom-rpc` | 0.1.0，`ratom = { path = "../ratom", features = ["tools"] }`；自带整套 tell 型编排：`tools_host.rs` 的 `subagent`/`collect_result`、`server.rs` 的账本 + 看护 + harvest、`session.rs` 的 `Dispatcher`/`Harvester` 装配、`gate.rs` 的拒绝式名额 |
+| CI | 只有 `ratom` 有 `.github/workflows/{ci,release,apt}.yml` 与 `scripts/pack_deb.py`；`ratom-rpc` 无 CI |
+| 测试基线 | `ratom`：`cargo test --all-features` 全绿（含 doctest）。`ratom-rpc`：`cargo test` 全绿（lib 92 / e2e 59 / security 2 / ws 1） |
+
+## 二、目标形态
+
+```
+ratom/                 ← workspace root，同时仍是 package `ratom`（内核 + CLI bin）
+├── src/               ← 内核：单据、会话、事件、工具注册
+├── workers/           ← ratom-workers 0.1.0（ask：父本轮阻塞等齐）
+└── dispatchers/       ← ratom-dispatchers 0.1.0（tell：派单回执 + 完成看护）
+ratom-rpc/             ← 只依赖 ratom + ratom-dispatchers，自己不再实现编排
+```
+
+同仓 workspace 的理由：两包与 `DelegatedTask` 形状强耦合，一次 CI 跑通三者；发布仍是三个独立 crate。
+
+## 三、已定决策（不再讨论）
+
+1. 内核只留单据，不内置交单工具。
+2. 一宿主一模式，两包不混装，运行时不可切。
+3. `dispatchers` 是**已实现逻辑的下沉**，`workers` 是**新模态**（当前无采用者，只做桩验证）。
+4. `workers` 第一版就做 `fork_turns` 透传（内核 `Session::prefix_upto` + `FileSessionStore::fork` 已具备）。
+5. 名额让位不做；`workers` 的适用面前提写清「无全局名额墙，或有让位策略（未实现）」。
+
+## 四、阶段与步骤
+
+### 阶段 0 迁入基线
+
+- 动作：`ratom` 一次提交（摘除内核交单工具 + 文档同步）；`ratom-rpc` 一次提交（平铺会话 + 派单回执 + 看护）。
+- 验收：提交前各跑一次全量测试；`git status` 干净。
+- 回滚：`git reset --soft HEAD~1`。
+
+### 阶段 1 workspace 化
+
+- 动作：
+  1. 根 `Cargo.toml` 顶部加 `[workspace] members = ["workers", "dispatchers"]`（`resolver` 由 edition 2024 决定，不显式写）。
+  2. 建两个空壳 crate（`workers/`、`dispatchers/`），先只放 `Cargo.toml` + `src/lib.rs`，依赖 `ratom = { path = ".." }`。
+  3. `scripts/pack_deb.py`：`cargo metadata` 返回的 `packages[0]` 在 workspace 下不保证是 `ratom`，改成按 `name == "ratom"` 挑选。
+  4. `.github/workflows/ci.yml`：`cargo test --all-targets` → `cargo test --workspace --all-targets`；clippy 同；wasm/no-default 门按包跑（`-p ratom`、`-p ratom-workers`、`-p ratom-dispatchers`）。
+  5. `.github/workflows/release.yml`：`crates` job 改按序发布——先 `ratom`，再两包（`cargo publish -p`），版本校验仍读根 `Cargo.toml` 的 `version`；`build`/`release` job 不动（bin 与 deb 都在根包）。
+- 验收：`cargo test --workspace` 与 `cargo clippy --workspace --all-targets -- -D warnings` 全绿；`cargo build --release --locked --bin ratom` 仍可；`python3 scripts/pack_deb.py` 能在本地取到 ratom 元数据（可用 `--help`/dry 部分验证）。
+- 回滚：删 `[workspace]` 一段与两个目录，还原 CI 两个文件。
+
+### 阶段 2 建 `ratom-dispatchers`（先做，有真实采用者可验证）
+
+- 动作：
+  1. 从 `ratom-rpc` 下沉：`subagent`/`collect_result` 工具（含 `MAX_TASKS`、中英文描述、`parse_tasks`）、账本（`ChildRecord`/`children_path`/读/写）、看护队列（`drain_pending_children`/`watch_children`/`harvest_children`）、收割文案（`WATCH_ANSWER_CHARS`/`answer_preview`）、`DispatchHost` trait 与 `Harvester` 抽象。
+  2. `ratom-rpc` 改为：实现 `DispatchHost`（spawn 子会话、给 snapshot、给账本目录、唤醒父会话），不再自带工具实现。
+  3. `ratom-rpc` 的 `session.rs` 装配点从「本地 trait」改为「调用 dispatchers 的 `install()`」。
+- 验收：`ratom-rpc` 全量测试数字回到 lib 92 / e2e 59 / security 2 / ws 1；`dispatchers` 自带三个单测（派单回执、看护每批只通知一次、超长结论走 `collect_result`）。
+- 风险：`e2e` 有一条历史 flaky（首轮挂 1 例、原样重跑全过），复跑三次再判定。
+
+### 阶段 3 建 `ratom-workers`
+
+- 动作：
+  1. 四工具 `spawn_agent`/`wait_agent`/`send_input`/`close_agent` + `AgentHost` trait（`spawn/send/wait/close`，句柄为包内 `AgentHandle`）。
+  2. `wait_agent` 的 `timeout_ms` 必填校验；等齐后汇总成**一条** `tool_result`。
+  3. `fork_turns` 透传给宿主 `spawn`。
+- 验收：用内存桩 `AgentHost` 覆盖四个用例——等齐汇总、超时返回已落定部分、`close` 兜底、`fork_turns` 原样透传。无真实采用者，文档注明。
+
+### 阶段 4 文档与版本
+
+- 动作：
+  1. 两包 README 用 `DESIGN-SUBAGENT.md` §6.4 的「解决什么/该选它/不该选它/代价」四段做开篇。
+  2. `DESIGN-SUBAGENT.md` 状态列：`dispatchers` 改「已实现」，`workers` 改「已实现（无采用者）」。
+  3. 版本：`ratom` 0.5.0（移除 `SubagentTool`/`Toolkit::subagent_tool` 属 breaking）、两包 0.1.0。
+- 验收：`grep -rn "DESIGN" skills/ docs/USAGE.md docs/TOOL_GUIDE.md README.md CLI.md` 零命中（对外文档不得链内部设计文档）。
+
+## 五、暂停点
+
+- 阶段 2 若发现 `ratom-rpc` 的账本/看护与宿主生命周期咬得太死、抽出来需要改内核 API，先停下报，不在内核上开口子。
+- 阶段 3 若 `AgentHost` 的形状逼宿主接受内核类型（如直接把 `SessionId` 写进 trait），说明抽错了层，退回改接口而不是改内核。
